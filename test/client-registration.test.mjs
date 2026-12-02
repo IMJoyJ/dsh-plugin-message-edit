@@ -33,7 +33,7 @@ test('declared client dependencies make the UI services available for registrati
       : undefined,
     effect: fn => fn(),
   });
-  assert.deepEqual(registered, ['settings.section', 'conversation.chat.node', 'conversation.view', 'conversation.chat.assistant-actions', 'conversation.chat.turnTail']);
+  assert.deepEqual(registered, ['settings.section', 'conversation.chat.node', 'conversation.view', 'conversation.chat.assistant-actions', 'conversation.chat.turnTail', 'sidebar.right.tab.compaction-summary.actions']);
 });
 
 test('a missing slots service fails visibly instead of silently disabling the module', () => {
@@ -72,7 +72,7 @@ test('Cordis waits for both session data and workspace navigation before applyin
   ctx.provide('uiWorkspace', { openSession() {} });
   await fiber;
   assert.equal(fiber.state, 2);
-  assert.deepEqual(registered, ['settings.section', 'conversation.chat.node', 'conversation.view', 'conversation.chat.assistant-actions', 'conversation.chat.turnTail']);
+  assert.deepEqual(registered, ['settings.section', 'conversation.chat.node', 'conversation.view', 'conversation.chat.assistant-actions', 'conversation.chat.turnTail', 'sidebar.right.tab.compaction-summary.actions']);
 });
 
 test('a user-renderer collision is reported while the other UI entries still register', () => {
@@ -91,7 +91,7 @@ test('a user-renderer collision is reported while the other UI entries still reg
       : undefined,
     effect: fn => fn(),
   });
-  assert.deepEqual(registered, ['settings.section', 'conversation.view', 'conversation.chat.assistant-actions', 'conversation.chat.turnTail']);
+  assert.deepEqual(registered, ['settings.section', 'conversation.view', 'conversation.chat.assistant-actions', 'conversation.chat.turnTail', 'sidebar.right.tab.compaction-summary.actions']);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0][0], /editing is unavailable/);
 });

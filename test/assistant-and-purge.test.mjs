@@ -243,7 +243,7 @@ test('inspect=assistant and edit-assistant support reasoning + text edits, clear
   assert.equal(assistantEvent.data.message.source.replayState, undefined, 'replayState must be stripped');
   assert.deepEqual(assistantEvent.data.message.content, [{ type: 'text', text: 'Edited RP reply' }]);
   assert.ok(Array.isArray(assistantEvent.data.stream));
-  assert.equal(childRec.events.at(-2).type, 'turn/end');
+  assert.equal(childRec.events.filter((e) => e.type === 'turn/end').length, 1);
   assert.equal(childRec.events.at(-1).type, 'message-tree/version');
 
   const emptyRejected = await h.invoke('POST', '/message-tree', {
@@ -815,10 +815,454 @@ test('client assistant editor UI & settings default to purge and submit edit-ass
 
   assert.equal(posts.length, 1);
   assert.equal(posts[0].action, 'edit-assistant');
+  assert.equal(posts[0].preserveFollowing, true);
   assert.equal(posts[0].retire, 'purge');
   assert.deepEqual(posts[0].blocks, [
     { blockIndex: 0, text: 'Edited thinking in UI' },
     { blockIndex: 1, text: 'Edited reply in UI' },
   ]);
   assert.deepEqual(opens, ['s2']);
+});
+
+test('real DSH 0.2.3-alpha.3 multi-compaction (A -> C1 -> B -> C2 -> C -> C3 -> D): edit B preserves tail & cache, edit C3 updates active model context (JSONL & SQLite)', async (t) => {
+  assert.ok(existsSync(`${DSH_ROOT}/packages/core/session/lib/index.js`), 'Expected built DSH 0.2.3-alpha.3 packages');
+  const { Context } = await import(pathToFileURL(`${DSH_ROOT}/packages/core/session/node_modules/@deepseek-ai/cordis/lib/index.js`).href);
+  const sessionMod = await import(pathToFileURL(`${DSH_ROOT}/packages/core/session/lib/index.js`).href);
+  const jsonlMod = await import(pathToFileURL(`${DSH_ROOT}/packages/session/session-persistence-jsonl/lib/index.js`).href);
+  const sqliteMod = await import(pathToFileURL(`${DSH_ROOT}/packages/session/session-persistence-sqlite/lib/index.js`).href);
+
+  for (const mode of ['jsonl', 'sqlite']) {
+    const dir = mkdtempSync(join(tmpdir(), `msg-edit-comp-${mode}-`));
+    const ctx = new Context();
+    let route;
+    const liveAgents = new Map();
+    const writers = new Map();
+    const detachers = new Map();
+
+    t.after(async () => {
+      for (const detach of detachers.values()) { try { detach(); } catch {} }
+      for (const w of writers.values()) { try { await w.close(); } catch {} }
+      await ctx.fiber.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await ctx.plugin(sessionMod.default);
+    await ctx.plugin(mode === 'jsonl' ? jsonlMod : sqliteMod, { root: dir, compression: 'none' });
+    ctx.provide('sessionQuery', {
+      async listSessions() { return ctx.sessionPersistence.list(); },
+      async readSession(id) {
+        const reader = await ctx.sessionPersistence.open(id, 'read');
+        try {
+          const read = await reader.read();
+          return { session: reader.header, events: read.events, inheritedEventCount: reader.inheritedEventCount };
+        } finally {
+          await reader.close();
+        }
+      },
+    });
+    ctx.provide('webServer', { register(spec) { route = spec.handler; return () => {}; } });
+    ctx.provide('workspaceRegistry', { archivedSessionIds: [], list: () => [] });
+
+    async function enterDurable(sessionId, opts = {}) {
+      const persistence = ctx.get('sessionPersistence');
+      const header = {
+        version: sessionMod.SESSION_FORMAT_VERSION,
+        id: sessionId,
+        createdAt: Date.now(),
+        cwd: dir,
+        isSeeded: Array.isArray(opts.seed),
+        ...opts.meta,
+      };
+      const session = sessionMod.Session.create(sessionId, opts.seed, header, opts.inheritedEventCount ?? 0);
+      const writer = await persistence.create(session.header, {
+        ...opts.inheritedEventCount === undefined ? {} : { inheritedEventCount: opts.inheritedEventCount },
+        ...opts.parentSource === undefined ? {} : { parentSource: opts.parentSource },
+      });
+      if (!opts.parentSource) {
+        const initEvents = session.snapshotEvents();
+        if (initEvents.length > 0) {
+          await writer.append(initEvents);
+          await writer.flush();
+        }
+      } else {
+        await writer.flush();
+      }
+      writers.set(sessionId, writer);
+      detachers.set(sessionId, ctx.sessions.enter(session));
+      ctx.sessions.announce(session);
+      const agent = {
+        session,
+        options: { provider: 'deepseek', model: 'deepseek-reasoner' },
+        inbox: { clear() {} },
+        runMaintenance: (fn) => fn(),
+        cancel() {},
+        whenIdle: async () => {},
+        followup() {},
+      };
+      liveAgents.set(sessionId, agent);
+      return agent;
+    }
+
+    async function disposeDurable(sessionId) {
+      liveAgents.delete(sessionId);
+      const s = ctx.sessions.get(sessionId);
+      if (s) await ctx.sessions.flush(s);
+      const d = detachers.get(sessionId);
+      if (d) { detachers.delete(sessionId); d(); }
+      const w = writers.get(sessionId);
+      if (w) { writers.delete(sessionId); await w.close(); }
+      return true;
+    }
+
+    ctx.provide('agents', {
+      get: (id) => liveAgents.get(id),
+      async create(opts) {
+        const agent = await enterDurable(opts.sessionId, {
+          ...opts,
+          // Keep parentSource aligned with SQLite API contract (parentSource.events)
+          parentSource: opts.parentSource ? {
+            sessionId: opts.parentSource.sessionId,
+            endSeq: opts.parentSource.endSeq,
+            events: opts.seed,
+          } : undefined,
+        });
+        await opts.setup({}, agent);
+        return { agent, async dispose() { await disposeDurable(opts.sessionId); } };
+      },
+      async dispose(id) { return disposeDurable(id); },
+    });
+
+    apply({
+      logger: console,
+      get: (name) => ctx.get(name),
+      effect: (fn) => fn(),
+      webServer: ctx.get('webServer'),
+      sessions: ctx.get('sessions'),
+      sessionPersistence: ctx.get('sessionPersistence'),
+      sessionQuery: ctx.get('sessionQuery'),
+      workspaceRegistry: ctx.get('workspaceRegistry'),
+      agents: ctx.get('agents'),
+    });
+
+    async function callRoute(method, url, body) {
+      const req = Readable.from(body === undefined ? [] : [JSON.stringify(body)]);
+      req.method = method;
+      req.url = url;
+      let status = 0;
+      let json = {};
+      await route(req, { writeHead(s) { status = s; }, end(raw) { json = JSON.parse(raw); } });
+      return { status, json };
+    }
+
+    const srcId = `rp-${mode}`;
+    const { session } = await enterDurable(srcId, { meta: { cwd: dir } });
+
+    function appendTurn(turn, uText, aText) {
+      session.append('turn/start', { turn });
+      if (turn === 1) {
+        session.append('step/start', { turn: 1, step: 1 });
+        session.append('system/message', {
+          turn: 1,
+          step: 1,
+          message: { id: 'sys-0', role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'System rules' }] },
+        }, { surfaceOp: 'append' });
+      }
+      const u = session.append('user/message', {
+        id: `u-${turn}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: uText }],
+      }, { surfaceOp: 'append' });
+      if (turn !== 1) session.append('step/start', { turn, step: 1 });
+      const a = session.append('assistant/message', {
+        turn, step: 1, stream: [],
+        message: {
+          id: `a-${turn}`, role: 'assistant',
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-reasoner', replayState: { sig: `s${turn}` } },
+          content: [{ type: 'reasoning', text: `think-${turn}` }, { type: 'text', text: aText }],
+        },
+      }, { surfaceOp: 'append' });
+      session.append('step/end', { turn, step: 1 });
+      session.append('turn/end', { turn, reason: { kind: 'completed' } });
+      return { u, a };
+    }
+
+    function appendCompaction(id, summaryText, startSeq, endSeq, shadowedSeqs) {
+      const start = session.append('compaction/start', { compactionId: id, turn: null });
+      const summary = session.append('compaction/summary', {
+        compactionId: id,
+        summary: [{ type: 'text', text: summaryText }],
+        shadowedRange: { start: startSeq, end: endSeq },
+        shadowedSeqs,
+        shadowedTokenCount: 1200,
+        provider: 'deepseek',
+        model: 'deepseek-reasoner',
+      });
+      const checkpoint = session.append('user/message', {
+        id: `cp-${id}`,
+        role: 'user',
+        source: { kind: 'compaction', compactionId: id },
+        content: [
+          { type: 'text', text: 'Checkpoint preamble\n\n<compacted-summary>' },
+          { type: 'text', text: summaryText },
+          { type: 'text', text: '</compacted-summary>' },
+        ],
+      }, {
+        surfaceOp: { op: 'replace', startSeq, endSeq },
+        sourceEventSeqs: [start.seq, summary.seq, ...shadowedSeqs],
+      });
+      session.append('compaction/end', { compactionId: id, turn: null });
+      return { summary, checkpoint };
+    }
+
+    const tA = appendTurn(1, 'Scene A', 'Reply A');
+    const c1 = appendCompaction('c1', '## Summary 1\n- A happened', tA.u.seq, tA.a.seq, [tA.u.seq, tA.a.seq]);
+    const tB = appendTurn(2, 'Context conflict phrasing B', 'Reply B');
+    const c2 = appendCompaction('c2', '## Summary 2\n- A and B happened', c1.checkpoint.seq, tB.a.seq, [c1.checkpoint.seq, tB.u.seq, tB.a.seq]);
+    const tC = appendTurn(3, 'Scene C', 'Reply C');
+    const c3 = appendCompaction('c3', '## Summary 3\n- A, B, C happened', c2.checkpoint.seq, tC.a.seq, [c2.checkpoint.seq, tC.u.seq, tC.a.seq]);
+    const tD1 = appendTurn(4, 'Scene D1', 'Reply D1');
+    const tD2 = appendTurn(5, 'Scene D2', 'Reply D2');
+    await ctx.sessions.flush(session);
+
+    const activeContextBeforeEditB = structuredClone(session.deriveMessages());
+    assert.equal(activeContextBeforeEditB.length, 6, 'system + c3 + D1(u,a) + D2(u,a)');
+
+    // Tree marks A, B, C shadowed by compaction, while D1 & D2 are active
+    const treeBefore = await callRoute('GET', `/message-tree?sessionId=${srcId}`);
+    assert.equal(treeBefore.status, 200);
+    const turnsMeta = treeBefore.json.versions[0].turns;
+    assert.equal(turnsMeta.find((x) => x.turn === 2).shadowedByCompaction, true);
+    assert.equal(turnsMeta.find((x) => x.turn === 4).shadowedByCompaction, undefined);
+
+    // 1) Polish shadowed user prompt B with preserveFollowing: true & default purge
+    const editB = await callRoute('POST', '/message-tree', {
+      action: 'edit',
+      sessionId: srcId,
+      eventSeq: tB.u.seq,
+      blockIndex: 0,
+      text: 'Polished phrasing B without losing C/D',
+      preserveFollowing: true,
+    });
+    assert.equal(editB.status, 200, JSON.stringify(editB.json));
+    assert.equal(editB.json.retire, 'purge');
+    assert.equal(editB.json.retiredSessionId, srcId);
+    const sAfterB = ctx.sessions.get(editB.json.sessionId);
+    assert.ok(sAfterB);
+    assert.equal(sAfterB.snapshotEvents()[tB.u.seq].data.content[0].text, 'Polished phrasing B without losing C/D');
+    assert.equal(sAfterB.snapshotEvents()[tD2.a.seq].data.message.content[1].text, 'Reply D2');
+    // KV cache invariant: active model messages [system, c3, D1, D2] are byte-for-byte unchanged!
+    assert.deepEqual(sAfterB.deriveMessages(), activeContextBeforeEditB);
+
+    // 2) Edit active assistant D1 while preserving D2
+    const editD1 = await callRoute('POST', '/message-tree', {
+      action: 'edit-assistant',
+      sessionId: sAfterB.id,
+      messageId: 'a-4',
+      blocks: [
+        { blockIndex: 0, text: 'Refined thought D1' },
+        { blockIndex: 1, text: 'Refined reply D1' },
+      ],
+    });
+    assert.equal(editD1.status, 200, JSON.stringify(editD1.json));
+    const sAfterD1 = ctx.sessions.get(editD1.json.sessionId);
+    assert.equal(sAfterD1.deriveMessages()[3].content[1].text, 'Refined reply D1');
+    assert.equal(sAfterD1.deriveMessages()[3].source.replayState, undefined);
+    assert.equal(sAfterD1.deriveMessages()[5].content[1].text, 'Reply D2', 'D2 must remain intact after editing D1');
+
+    // 3) Inspect C1 (shadowed) vs C3 (active), then edit C3 with ## Pinned block while preserving D1 & D2
+    const inspC1 = await callRoute('GET', `/message-tree?inspect=compaction&sessionId=${sAfterD1.id}&summarySeq=${c1.summary.seq}`);
+    assert.equal(inspC1.status, 200);
+    assert.equal(inspC1.json.shadowedByCompaction, true);
+
+    const inspC3 = await callRoute('GET', `/message-tree?inspect=compaction&sessionId=${sAfterD1.id}&summarySeq=${c3.summary.seq}`);
+    assert.equal(inspC3.status, 200);
+    assert.equal(inspC3.json.shadowedByCompaction, false);
+    assert.equal(inspC3.json.summaryText, '## Summary 3\n- A, B, C happened');
+
+    const revisedSummary = '## Summary 3 (Edited)\n- A, B, C happened with lore fixed\n\n## Pinned\n- Protagonist never betrays the guild';
+    const editC3 = await callRoute('POST', '/message-tree', {
+      action: 'edit-compaction',
+      sessionId: sAfterD1.id,
+      summarySeq: c3.summary.seq,
+      text: revisedSummary,
+    });
+    assert.equal(editC3.status, 200, JSON.stringify(editC3.json));
+    assert.equal(editC3.json.retire, 'purge');
+    const sAfterC3 = ctx.sessions.get(editC3.json.sessionId);
+    const derivedAfterC3 = sAfterC3.deriveMessages();
+    assert.equal(derivedAfterC3.length, 6, 'system + revised C3 + D1(u,a) + D2(u,a)');
+    assert.equal(derivedAfterC3[1].content[0].text, 'Checkpoint preamble\n\n<compacted-summary>');
+    assert.equal(derivedAfterC3[1].content[1].text, revisedSummary);
+    assert.equal(derivedAfterC3[1].content[2].text, '</compacted-summary>');
+    assert.equal(derivedAfterC3[3].content[1].text, 'Refined reply D1');
+    assert.equal(derivedAfterC3[5].content[1].text, 'Reply D2');
+
+    // Cold restore reproduces the edited compaction summary & preserved tail
+    await disposeDurable(sAfterC3.id);
+    const cold = await ctx.sessionQuery.readSession(sAfterC3.id);
+    const restored = sessionMod.Session.fromRestore(sAfterC3.id, cold.events, cold.session, cold.inheritedEventCount, 'owned');
+    assert.equal(restored.deriveMessages()[1].content[1].text, revisedSummary);
+    assert.equal(restored.deriveMessages()[5].content[1].text, 'Reply D2');
+  }
+});
+
+test('client UserMessageView sends preserveFollowing + shows shadowed hint, and CompactionSummaryEditor edits summary with Pinned insert', async (t) => {
+  const { readFileSync } = await import('node:fs');
+  const { runInNewContext } = await import('node:vm');
+  const bundle = readFileSync(CLIENT_BUNDLE, 'utf8');
+  const dom = new JSDOM('<!doctype html><html><head></head><body><div id="root"></div></body></html>', {
+    url: 'https://message-edit.test/',
+  });
+  const previous = new Map();
+  for (const [k, v] of Object.entries({ window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true })) {
+    previous.set(k, Object.getOwnPropertyDescriptor(globalThis, k));
+    Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v });
+  }
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(dom.window.document.getElementById('root'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    dom.window.close();
+    for (const [k, d] of previous) {
+      if (d) Object.defineProperty(globalThis, k, d);
+      else delete globalThis[k];
+    }
+  });
+
+  const posts = [];
+  const opens = [];
+  dom.window.fetch = async (url, init) => {
+    if (String(url).includes('inspect=compaction')) {
+      return {
+        ok: true,
+        json: async () => ({
+          sessionId: 's1',
+          summarySeq: 29,
+          checkpointSeq: 30,
+          shadowedByCompaction: false,
+          summaryText: '## Summary\n- Old bullet',
+          estimatedTokens: 120,
+        }),
+      };
+    }
+    if (init?.method === 'POST') {
+      const payload = JSON.parse(init.body);
+      posts.push(payload);
+      return {
+        ok: true,
+        json: async () => ({ sessionId: payload.action === 'edit-compaction' ? 's3' : 's2', retire: payload.retire, retiredSessionId: 's1' }),
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        sessionId: 's1',
+        versions: [{
+          sessionId: 's1',
+          createdAt: 1,
+          turns: [{ turn: 1, text: 'Old B', time: 1, shadowedByCompaction: true }],
+        }],
+      }),
+    };
+  };
+
+  let plugin;
+  dom.window.__ModuleLoader__ = {
+    load({ factory }) {
+      plugin = factory((name) => (name === 'react' ? React : {}));
+    },
+  };
+  runInNewContext(bundle, { window: dom.window, console });
+
+  const entries = new Map();
+  const locale = createLocale(['en']);
+  const sessions = {
+    list: {
+      getSnapshot: () => ({ phase: 'ready', ids: ['s1', 's2', 's3'], byId: { s1: { id: 's1', running: false }, s2: { id: 's2', running: false }, s3: { id: 's3', running: false } } }),
+      subscribe: () => () => {},
+    },
+  };
+  plugin.apply({
+    get: (name) => ({
+      locale,
+      sessions,
+      uiWorkspace: { openSession(id) { opens.push(id); } },
+      slots: {
+        inject: (_name, fn) => fn(),
+        register(spec, component) {
+          entries.set(spec.name, component);
+          return () => {};
+        },
+      },
+    })[name],
+    effect: (fn) => fn(),
+  });
+
+  const UserView = entries.get('conversation.chat.node');
+  const CompactionEditor = entries.get('sidebar.right.tab.compaction-summary.actions');
+  assert.ok(UserView && CompactionEditor);
+
+  await act(async () => {
+    root.render(React.createElement('div', null,
+      React.createElement(UserView, {
+        sessionId: 's1',
+        node: {
+          kind: 'user',
+          location: { kind: 'turn', turn: 1 },
+          data: { seq: 12, content: [{ type: 'text', text: 'Old B' }] },
+        },
+      }),
+      React.createElement(CompactionEditor, {
+        sessionId: 's1',
+        summarySeq: 29,
+        summaryMarkdown: '## Summary\n- Old bullet',
+      })
+    ));
+  });
+
+  // 1) Click edit on shadowed user message -> verifies shadowed hint & single Save button sending preserveFollowing: true
+  const userEditBtn = dom.window.document.querySelector('button.mtx-act[data-act="edit"]');
+  assert.ok(userEditBtn);
+  await act(async () => { userEditBtn.click(); });
+  assert.match(dom.window.document.body.textContent, /Superseded by a later compaction/);
+
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set;
+  const userTextarea = dom.window.document.querySelector('textarea.mtx-textarea');
+  await act(async () => {
+    setter.call(userTextarea, 'Polished B');
+    userTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  });
+  const userSaveBtn = dom.window.document.querySelector('.mtx-editor-actions button[data-primary]');
+  assert.equal(userSaveBtn.textContent, 'Save');
+  await act(async () => { userSaveBtn.click(); });
+
+  assert.equal(posts[0].action, 'edit');
+  assert.equal(posts[0].preserveFollowing, true);
+  assert.equal(posts[0].retire, 'purge');
+
+  // 2) Open compaction summary editor -> insert ## Pinned -> save
+  const compBar = dom.window.document.querySelector('.mtx-comp-wrap');
+  assert.ok(compBar);
+  assert.match(compBar.textContent, /Active in context/);
+  const compEditBtn = compBar.querySelector('.mtx-comp-bar button.mtx-btn');
+  await act(async () => { compEditBtn.click(); });
+
+  const pinBtn = compBar.querySelector('.mtx-comp-tools button.mtx-btn');
+  assert.ok(pinBtn);
+  await act(async () => { pinBtn.click(); });
+
+  const compTextarea = compBar.querySelector('textarea.mtx-comp-textarea');
+  assert.match(compTextarea.value, /## Pinned\n- /);
+  await act(async () => {
+    setter.call(compTextarea, compTextarea.value + 'Never break canon');
+    compTextarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  });
+
+  const compSaveBtn = compBar.querySelector('.mtx-asst-actions button[data-primary]');
+  await act(async () => { compSaveBtn.click(); });
+
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].action, 'edit-compaction');
+  assert.equal(posts[1].summarySeq, 29);
+  assert.equal(posts[1].retire, 'purge');
+  assert.match(posts[1].text, /## Pinned\n- Never break canon/);
+  assert.deepEqual(opens, ['s2', 's3']);
 });

@@ -865,6 +865,7 @@ const assistantEditStore = {
         messageId,
         turn: data.turn,
         eventSeq: data.eventSeq,
+        shadowedByCompaction: !!data.shadowedByCompaction,
         loading: false,
         busy: false,
         error: data.hasToolCalls ? 'tool-calls-unsupported' : null,
@@ -903,6 +904,7 @@ const assistantEditStore = {
         eventSeq: cur.eventSeq,
         messageId: cur.messageId,
         blocks: cur.blocks.map(function (b) { return { blockIndex: b.blockIndex, text: b.draft }; }),
+        preserveFollowing: true,
         stopPrevious: !!(prefs && prefs.stopOnEdit),
         retire: (prefs && prefs.retireMode) || 'purge',
       });
@@ -1352,6 +1354,17 @@ const CSS = [
   '.mtx-asst-footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}',
   '.mtx-asst-actions{display:flex;align-items:center;gap:8px;margin-left:auto}',
   '.mtx-asst-note{font-size:11.5px;color:var(--dsw-alias-label-tertiary)}',
+  '.mtx-comp-wrap{display:flex;flex-direction:column;gap:8px;padding:10px 14px;border-bottom:1px solid color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 20%,transparent);background:color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 6%,var(--dsw-alias-bg-base,Canvas))}',
+  '.mtx-comp-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+  '.mtx-comp-badge{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;line-height:16px}',
+  '.mtx-comp-badge[data-active]{background:color-mix(in srgb,#22c55e 18%,transparent);color:#16a34a}',
+  '.mtx-comp-badge[data-shadowed]{background:color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 16%,transparent);color:var(--dsw-alias-label-secondary)}',
+  '.mtx-comp-meta{font-size:11.5px;color:var(--dsw-alias-label-tertiary)}',
+  '.mtx-comp-spacer{flex:1}',
+  '.mtx-comp-editor{display:flex;flex-direction:column;gap:8px}',
+  '.mtx-comp-tools{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+  '.mtx-comp-textarea{width:100%;min-height:260px;resize:vertical;border:1px solid color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 24%,transparent);border-radius:10px;padding:10px 12px;box-sizing:border-box;outline:none;background:var(--dsw-alias-bg-base,Canvas);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:20px}',
+  '.mtx-comp-textarea:focus{border-color:var(--dsw-alias-accent-primary,#4b8dff)}',
 ].join('');
 
 return {
@@ -1407,8 +1420,18 @@ return {
         replyBlockLabel: 'Reply',
         loadingAssistant: 'Loading message blocks…',
         assistantToolCallsUnsupported: 'Steps containing tool calls cannot be edited; only final replies and thinking blocks are editable.',
-        assistantNotePurge: 'Saves by replacing this session cleanly; thinking signatures are dropped.',
-        assistantNoteBranch: 'Creates a branch from before this reply; thinking signatures are dropped.',
+        assistantNotePurge: 'Saves in place while keeping all subsequent turns (replaces old session); thinking signatures are dropped.',
+        assistantNoteBranch: 'Saves as a new branch while keeping all subsequent turns; thinking signatures are dropped.',
+        shadowedEditHint: 'Superseded by a later compaction: saving updates the transcript without invalidating cache. Edit the active compaction summary if the model should remember this change.',
+        editedCompaction: 'Edited compaction summary',
+        compactionEdit: 'Edit summary',
+        compactionActiveBadge: 'Active in context',
+        compactionShadowedBadge: 'Superseded by later compaction',
+        compactionShadowedHint: 'This summary has been superseded by a newer compaction. Edits update the record only and do not alter active model context.',
+        compactionInsertPinned: '+ Insert ## Pinned section',
+        compactionPinnedHint: 'Future automatic and manual compactions preserve items under ## Pinned verbatim unless later messages override them.',
+        compactionTokens: '~{count} tokens',
+        compactionTokensDiff: '~{before} → {after} tokens',
         retireLabel: 'After editing or retrying',
         retire_purge: 'Delete old session (recommended)',
         retire_archive: 'Archive old session',
@@ -1469,8 +1492,18 @@ return {
         replyBlockLabel: '回复正文 (Reply)',
         loadingAssistant: '正在加载消息内容…',
         assistantToolCallsUnsupported: '暂不支持编辑包含工具调用的步骤，仅支持编辑最终回复与思考链。',
-        assistantNotePurge: '保存后将直接替换当前会话并删除旧会话；修改思考链/回复时会自动移除签名。',
-        assistantNoteBranch: '将在该条回复之前新建分支并丢弃思考签名。',
+        assistantNotePurge: '保存修改并保留后续全部对话（同时清理旧会话）；修改思考链/回复时会自动移除签名。',
+        assistantNoteBranch: '新建分支保存修改并保留后续全部对话；修改思考链/回复时会自动移除签名。',
+        shadowedEditHint: '此消息已被后续压缩覆盖：保存仅更新对话记录且不影响缓存；如需模型在后续对话中记住此改动，请同步编辑当前生效的压缩摘要。',
+        editedCompaction: '编辑了上下文压缩摘要',
+        compactionEdit: '编辑摘要',
+        compactionActiveBadge: '当前生效',
+        compactionShadowedBadge: '已被后续压缩覆盖',
+        compactionShadowedHint: '此摘要已被更晚的压缩覆盖：保存仅更新记录，不会改变模型当前读取的上下文。',
+        compactionInsertPinned: '＋ 插入 Pinned 保留区',
+        compactionPinnedHint: '后续自动/手动压缩将优先原样保留 ## Pinned 区块内的设定与约束，除非后续对话明确推翻。',
+        compactionTokens: '约 {count} tokens',
+        compactionTokensDiff: '约 {before} → {after} tokens',
         retireLabel: '编辑 / 重试后如何处理原会话',
         retire_purge: '删除原会话（推荐）',
         retire_archive: '归档原会话',
@@ -1531,8 +1564,18 @@ return {
         replyBlockLabel: 'Ответ',
         loadingAssistant: 'Загрузка содержимого…',
         assistantToolCallsUnsupported: 'Шаги с вызовами инструментов редактировать нельзя; доступны только итоговые ответы и размышления.',
-        assistantNotePurge: 'Старая сессия будет удалена после сохранения; подписи размышлений сбрасываются.',
-        assistantNoteBranch: 'Создастся ветка перед этим ответом; подписи размышлений сбрасываются.',
+        assistantNotePurge: 'Сохраняет правки с сохранением всех последующих ходов (удаляя старую сессию); подписи размышлений сбрасываются.',
+        assistantNoteBranch: 'Сохраняет правки в новой ветке с сохранением последующих ходов; подписи размышлений сбрасываются.',
+        shadowedEditHint: 'Перекрыто более поздним сжатием: сохранение обновит запись без сброса кэша. Отредактируйте актуальную сводку сжатия, если модель должна помнить изменение.',
+        editedCompaction: 'Изменена сводка сжатия',
+        compactionEdit: 'Редактировать сводку',
+        compactionActiveBadge: 'Активна в контексте',
+        compactionShadowedBadge: 'Перекрыта более поздним сжатием',
+        compactionShadowedHint: 'Эта сводка перекрыта более новым сжатием: правки обновят только запись и не повлияют на текущий контекст модели.',
+        compactionInsertPinned: '+ Вставить блок ## Pinned',
+        compactionPinnedHint: 'Последующие сжатия сохраняют пункты в ## Pinned дословно, если более поздние сообщения их не отменяют.',
+        compactionTokens: '~{count} токенов',
+        compactionTokensDiff: '~{before} → {after} токенов',
         retireLabel: 'После редактирования или повтора',
         retire_purge: 'Удалить старую сессию (рекомендуется)',
         retire_archive: 'Архивировать старую сессию',
@@ -1831,7 +1874,6 @@ return {
 
       async function submit() {
         const blockIndex = firstTextBlockIndex(data.content);
-        // An unchanged draft is still a resend: it branches and regenerates.
         if (blockIndex === -1 || draft.trim() === '') { setEditing(false); return; }
         setBusy(true);
         setError(null);
@@ -1842,6 +1884,7 @@ return {
             eventSeq: data.seq,
             blockIndex: blockIndex,
             text: draft,
+            preserveFollowing: true,
             stopPrevious: prefs.stopOnEdit,
             retire: prefs.retireMode || 'purge',
           });
@@ -1937,6 +1980,11 @@ return {
             onClick: submit,
           }, label);
         };
+        const currentVersion = versions.find(function (v) { return v.sessionId === sessionId; });
+        const turnInfo = currentVersion && Array.isArray(currentVersion.turns)
+          ? currentVersion.turns.find(function (item) { return item.turn === turn; })
+          : undefined;
+        const shadowedByCompaction = !!(turnInfo && turnInfo.shadowedByCompaction);
         return React.createElement('div', { className: 'mtx-row' },
           React.createElement('div', { className: 'mtx-editor' },
             React.createElement('textarea', {
@@ -1950,9 +1998,10 @@ return {
               },
             }),
             images > 0 ? React.createElement('div', { className: 'mtx-img' }, t('images', { count: images })) : null,
+            shadowedByCompaction ? React.createElement('div', { className: 'mtx-asst-note' }, t('shadowedEditHint')) : null,
             error ? React.createElement('div', { className: 'mtx-error' }, error) : null,
             React.createElement('div', { className: 'mtx-editor-actions' },
-              cancelButton('c-in'), confirmButton('s-in', t('send'))
+              cancelButton('c-in'), confirmButton('s-in', t('save'))
             )
           ),
           React.createElement('div', { className: 'mtx-editor-outside' },
@@ -2214,6 +2263,7 @@ return {
       function cardTitle(n) {
         if (n.deleted) return t('deletedVersion');
         if (n.isRoot) return t('original');
+        if (n.operation === 'edit-compaction') return t('editedCompaction');
         if (n.operation === 'edit-assistant') return t('editedAssistant', { turn: n.turn });
         if (n.operation === 'edit') return t('edited', { turn: n.turn });
         if (n.operation === 'retry') return t('retried', { turn: n.turn });
@@ -2262,7 +2312,7 @@ return {
               ref: function (el) { if (el) cardEls.current.set(n.id, el); else cardEls.current.delete(n.id); },
             },
               React.createElement('span', { className: 'mtx-card-icon' },
-                n.deleted ? '∅' : n.isRoot ? '●' : (n.operation === 'retry' ? '↻' : (n.operation === 'edit' || n.operation === 'edit-assistant' ? '✎' : '💬'))),
+                n.deleted ? '∅' : n.isRoot ? '●' : (n.operation === 'retry' ? '↻' : (n.operation === 'edit' || n.operation === 'edit-assistant' || n.operation === 'edit-compaction' ? '✎' : '💬'))),
               React.createElement('span', { className: 'mtx-card-main' },
                 React.createElement('span', { className: 'mtx-card-title' }, cardTitle(n)),
                 React.createElement('span', { className: 'mtx-card-sub' }, sub)
@@ -2453,7 +2503,9 @@ return {
         errText ? React.createElement('div', { className: 'mtx-error' }, errText) : null,
         React.createElement('div', { className: 'mtx-asst-footer' },
           React.createElement('span', { className: 'mtx-asst-note' },
-            t((prefs.retireMode || 'purge') === 'purge' ? 'assistantNotePurge' : 'assistantNoteBranch')),
+            editState.shadowedByCompaction
+              ? t('shadowedEditHint')
+              : t((prefs.retireMode || 'purge') === 'purge' ? 'assistantNotePurge' : 'assistantNoteBranch')),
           React.createElement('div', { className: 'mtx-asst-actions' },
             React.createElement('button', {
               type: 'button', className: 'mtx-btn', disabled: editState.busy,
@@ -2517,6 +2569,158 @@ return {
       }
     });
 
+    function estimateClientTokens(text) {
+      if (typeof text !== 'string' || text.length === 0) return 0;
+      let units = 0;
+      for (let i = 0; i < text.length; i += 1) {
+        units += text.charCodeAt(i) > 0x2e7f ? 0.67 : 0.25;
+      }
+      return Math.max(1, Math.ceil(units));
+    }
+
+    function CompactionSummaryEditor(props) {
+      const sessionId = props.sessionId;
+      const summarySeq = typeof props.summarySeq === 'number' ? props.summarySeq : undefined;
+      const initialMarkdown = typeof props.summaryMarkdown === 'string' ? props.summaryMarkdown : '';
+      const prefs = usePrefs();
+      const list = useSessionList();
+      const summary = sessionId !== undefined ? list.byId[sessionId] : undefined;
+      const running = !!(summary && summary.running);
+      const [meta, setMeta] = React.useState({
+        loading: true,
+        summarySeq: summarySeq,
+        shadowedByCompaction: false,
+        estimatedTokens: estimateClientTokens(initialMarkdown),
+        summaryText: initialMarkdown,
+      });
+      const [editing, setEditing] = React.useState(false);
+      const [draft, setDraft] = React.useState(initialMarkdown);
+      const [busy, setBusy] = React.useState(false);
+      const [error, setError] = React.useState(null);
+
+      React.useEffect(function () {
+        setEditing(false);
+        setError(null);
+        setDraft(initialMarkdown);
+        if (!sessionId) return;
+        const g = realGlobal();
+        if (!g || typeof g.fetch !== 'function') return;
+        let cancelled = false;
+        const query = ROUTE + '?inspect=compaction&sessionId=' + encodeURIComponent(sessionId)
+          + (summarySeq !== undefined ? '&summarySeq=' + encodeURIComponent(String(summarySeq)) : '');
+        g.fetch(query, { cache: 'no-store' })
+          .then(function (res) { return res.json().catch(function () { return {}; }).then(function (data) { return { ok: res.ok, data: data }; }); })
+          .then(function (out) {
+            if (cancelled || !out.ok) return;
+            const text = typeof out.data.summaryText === 'string' ? out.data.summaryText : initialMarkdown;
+            setMeta({
+              loading: false,
+              summarySeq: typeof out.data.summarySeq === 'number' ? out.data.summarySeq : summarySeq,
+              shadowedByCompaction: !!out.data.shadowedByCompaction,
+              estimatedTokens: typeof out.data.estimatedTokens === 'number' ? out.data.estimatedTokens : estimateClientTokens(text),
+              summaryText: text,
+            });
+            setDraft(text);
+          })
+          .catch(function () {
+            if (!cancelled) {
+              setMeta(function (prev) { return Object.assign({}, prev, { loading: false }); });
+            }
+          });
+        return function () { cancelled = true; };
+      }, [sessionId, summarySeq, initialMarkdown]);
+
+      if (!sessionId) return null;
+      const disabled = (running && !prefs.stopOnEdit) || busy;
+      const draftTokens = estimateClientTokens(draft);
+      const hasPinned = /^##\s+Pinned\b/im.test(draft);
+
+      function insertPinned() {
+        if (hasPinned) return;
+        const base = draft.replace(/\s+$/, '');
+        setDraft((base ? base + '\n\n' : '') + '## Pinned\n- ');
+      }
+
+      async function saveSummary() {
+        if (busy || draft.trim() === '') return;
+        setBusy(true);
+        setError(null);
+        try {
+          const payload = {
+            action: 'edit-compaction',
+            sessionId: sessionId,
+            text: draft,
+            stopPrevious: prefs.stopOnEdit,
+            retire: prefs.retireMode || 'purge',
+          };
+          if (typeof meta.summarySeq === 'number') payload.summarySeq = meta.summarySeq;
+          const result = await mutate(payload);
+          if (result.retiredSessionId) treeStore.bySession.delete(result.retiredSessionId);
+          treeStore.load(result.sessionId);
+          setEditing(false);
+          openWhenListed(navigation, result.sessionId);
+        } catch (e) {
+          setError(operationError(e));
+        }
+        setBusy(false);
+      }
+
+      return React.createElement('div', { className: 'mtx-comp-wrap' },
+        React.createElement('div', { className: 'mtx-comp-bar' },
+          React.createElement('span', {
+            className: 'mtx-comp-badge',
+            'data-active': !meta.shadowedByCompaction || undefined,
+            'data-shadowed': meta.shadowedByCompaction || undefined,
+          }, meta.shadowedByCompaction ? t('compactionShadowedBadge') : t('compactionActiveBadge')),
+          React.createElement('span', { className: 'mtx-comp-meta' },
+            editing
+              ? t('compactionTokensDiff', { before: meta.estimatedTokens, after: draftTokens })
+              : t('compactionTokens', { count: meta.estimatedTokens })),
+          React.createElement('span', { className: 'mtx-comp-spacer' }),
+          !editing ? React.createElement('button', {
+            type: 'button',
+            className: 'mtx-btn',
+            disabled: disabled,
+            onClick: function () { setDraft(meta.summaryText || initialMarkdown); setError(null); setEditing(true); },
+          }, t('compactionEdit')) : null
+        ),
+        editing ? React.createElement('div', { className: 'mtx-comp-editor' },
+          React.createElement('div', { className: 'mtx-comp-tools' },
+            React.createElement('button', {
+              type: 'button',
+              className: 'mtx-btn',
+              disabled: busy || hasPinned,
+              onClick: insertPinned,
+            }, t('compactionInsertPinned')),
+            React.createElement('span', { className: 'mtx-asst-note' }, t('compactionPinnedHint'))
+          ),
+          React.createElement('textarea', {
+            className: 'mtx-comp-textarea',
+            value: draft,
+            disabled: busy,
+            onChange: function (e) { setDraft(e.target.value); },
+            onKeyDown: function (e) {
+              if (e.key === 'Escape') setEditing(false);
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) saveSummary();
+            },
+          }),
+          meta.shadowedByCompaction ? React.createElement('div', { className: 'mtx-asst-note' }, t('compactionShadowedHint')) : null,
+          error ? React.createElement('div', { className: 'mtx-error' }, error) : null,
+          React.createElement('div', { className: 'mtx-asst-actions' },
+            React.createElement('button', {
+              type: 'button', className: 'mtx-btn', disabled: busy,
+              onClick: function () { setEditing(false); setError(null); },
+            }, t('cancel')),
+            React.createElement('button', {
+              type: 'button', className: 'mtx-btn', 'data-primary': '',
+              disabled: busy || draft.trim() === '',
+              onClick: saveSummary,
+            }, t('save'))
+          )
+        ) : null
+      );
+    }
+
     slots.inject('conversation.chat.turnTail', function () {
       try {
         return slots.register(
@@ -2525,6 +2729,18 @@ return {
         );
       } catch (e) {
         console.warn('[dsh-plugin-message-edit] Failed to register assistant inline editor.', e);
+        return function () {};
+      }
+    });
+
+    slots.inject('sidebar.right.tab.compaction-summary.actions', function () {
+      try {
+        return slots.register(
+          { name: 'sidebar.right.tab.compaction-summary.actions', id: 'message-tree-compaction-editor' },
+          CompactionSummaryEditor
+        );
+      } catch (e) {
+        console.warn('[dsh-plugin-message-edit] Failed to register compaction summary editor.', e);
         return function () {};
       }
     });

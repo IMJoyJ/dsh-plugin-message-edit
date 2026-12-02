@@ -370,7 +370,7 @@ test('a context-window refusal is explained in the editor in the user\'s languag
   const doc = await mount(t, [text('Late question')], undefined, { locale: createLocale(['zh']), fetch: refusingFetch(posts) });
   await act(async () => doc.querySelector('[data-act="edit"]').click());
   const area = doc.querySelector('textarea');
-  await act(async () => [...doc.querySelectorAll('button')].find(button => button.textContent === '发送').click());
+  await act(async () => [...doc.querySelectorAll('button')].find(button => button.textContent === '保存').click());
   assert.equal(posts.length, 1);
   assert.equal(posts[0].action, 'edit');
   assert.equal(doc.querySelector('.mtx-error').textContent,
