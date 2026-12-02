@@ -49,7 +49,16 @@ const out = PROLOGUE + fragment + EPILOGUE;
 const target = join(root, 'lib', 'client.js');
 
 if (process.argv.includes('--check')) {
-  const current = readFileSync(target, 'utf8');
+  let current;
+  try {
+    current = readFileSync(target, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      console.error('lib/client.js is stale — run: node scripts/build-client.mjs');
+      process.exit(1);
+    }
+    throw error;
+  }
   if (current !== out) {
     console.error('lib/client.js is stale — run: node scripts/build-client.mjs');
     process.exit(1);

@@ -477,11 +477,12 @@ function installFamilyRename(slots, sessions) {
 
 /* --------------------------------------------------------------- prefs -- */
 
-// Behaviour toggles, persisted next to the style choice. Both default to the
-// behaviour the user asked for rather than the old one.
+// Behaviour toggles, persisted next to the style choice.
 const PREFS_KEY = 'dsh-plugin-message-tree:prefs';
 // Which version opening a conversation lands on.
 const OPEN_VERSIONS = ['recent', 'last', 'root'];
+// How an existing session is handled after editing or retrying.
+const RETIRE_MODES = ['purge', 'archive', 'keep'];
 const PREFS_DEFAULTS = {
   // Opt in to one sidebar entry per conversation family.
   foldSidebar: false,
@@ -489,6 +490,8 @@ const PREFS_DEFAULTS = {
   openVersion: 'recent',
   // Cancel a still-running turn before an edit forks the conversation.
   stopOnEdit: true,
+  // Replace in-place by purging the superseded session so searches stay clean during RP rerolls.
+  retireMode: 'purge',
 };
 
 /** A stored choice, or the one the former on/off "remember" switch meant. */
@@ -512,6 +515,7 @@ const prefsStore = {
       const out = {};
       for (const k in PREFS_DEFAULTS) {
         out[k] = k === 'openVersion' ? storedOpenVersion(parsed)
+          : k === 'retireMode' ? (parsed && RETIRE_MODES.indexOf(parsed.retireMode) !== -1 ? parsed.retireMode : PREFS_DEFAULTS.retireMode)
           : parsed && typeof parsed[k] === 'boolean' ? parsed[k] : PREFS_DEFAULTS[k];
       }
       this.value = out;
@@ -757,8 +761,10 @@ async function openVersionTarget(navigation, v) {
   if (v.archived) {
     try {
       await mutate({ action: 'activate', sessionId: v.sessionId });
-      treeStore.invalidate();
-    } catch (e) {}
+      treeStore.invalidate(v.sessionId);
+    } catch (e) {
+      console.warn('[dsh-plugin-message-edit] Failed to unarchive version:', e);
+    }
   }
   openWhenListed(navigation, v.sessionId);
 }
@@ -779,12 +785,22 @@ function openWhenListed(navigation, sessionId) {
   const open = navigation.openVersion;
   if (!list || typeof list.getSnapshot !== 'function') { open(sessionId); return; }
   if (list.getSnapshot().byId[sessionId] !== undefined) { open(sessionId); return; }
-  const stop = list.subscribe(function () {
-    if (list.getSnapshot().byId[sessionId] !== undefined) {
-      stop();
+  let done = false;
+  let timer;
+  let stop = function () {};
+  const cleanup = function () {
+    if (done) return;
+    done = true;
+    if (timer) clearTimeout(timer);
+    stop();
+  };
+  stop = list.subscribe(function () {
+    if (!done && list.getSnapshot().byId[sessionId] !== undefined) {
+      cleanup();
       open(sessionId);
     }
   });
+  timer = setTimeout(cleanup, 15000);
 }
 
 async function mutate(operation) {
@@ -797,11 +813,117 @@ async function mutate(operation) {
   const body = await res.json().catch(function () { return {}; });
   if (!res.ok) {
     const error = new Error(body.error || ('HTTP ' + res.status));
+    if (body.code) Object.assign(error, { code: body.code });
     // Refusals the editor can explain in the user's language.
-    if (body.code === 'context-window') Object.assign(error, { code: body.code, tokens: body.tokens, window: body.window });
+    if (body.code === 'context-window') Object.assign(error, { tokens: body.tokens, window: body.window });
     throw error;
   }
   return body;
+}
+
+const assistantEditStore = {
+  active: null,
+  listeners: [],
+  notify() {
+    for (let i = 0; i < this.listeners.length; i++) {
+      try { this.listeners[i](); } catch (e) {}
+    }
+  },
+  subscribe(fn) {
+    const listeners = this.listeners;
+    listeners.push(fn);
+    return function () {
+      const at = listeners.indexOf(fn);
+      if (at !== -1) listeners.splice(at, 1);
+    };
+  },
+  close() {
+    if (this.active === null) return;
+    this.active = null;
+    this.notify();
+  },
+  async open(sessionId, messageId) {
+    if (!sessionId || !messageId) return;
+    if (this.active && this.active.sessionId === sessionId && this.active.messageId === messageId) {
+      this.close();
+      return;
+    }
+    const g = realGlobal();
+    if (!g || typeof g.fetch !== 'function') return;
+    const token = { sessionId, messageId };
+    this.active = { sessionId, messageId, turn: null, eventSeq: null, loading: true, busy: false, error: null, blocks: [] };
+    this.notify();
+    try {
+      const url = ROUTE + '?inspect=assistant&sessionId=' + encodeURIComponent(sessionId)
+        + '&messageId=' + encodeURIComponent(messageId);
+      const res = await g.fetch(url, { cache: 'no-store' });
+      const data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      if (!this.active || this.active.sessionId !== token.sessionId || this.active.messageId !== token.messageId) return;
+      this.active = {
+        sessionId,
+        messageId,
+        turn: data.turn,
+        eventSeq: data.eventSeq,
+        loading: false,
+        busy: false,
+        error: data.hasToolCalls ? 'tool-calls-unsupported' : null,
+        blocks: Array.isArray(data.blocks)
+          ? data.blocks.map(function (b) { return { blockIndex: b.blockIndex, type: b.type, text: b.text, draft: b.text }; })
+          : [],
+      };
+      this.notify();
+    } catch (e) {
+      if (!this.active || this.active.sessionId !== token.sessionId || this.active.messageId !== token.messageId) return;
+      this.active = Object.assign({}, this.active, { loading: false, error: String((e && e.message) || e) });
+      this.notify();
+    }
+  },
+  updateDraft(blockIndex, draft) {
+    if (!this.active || !Array.isArray(this.active.blocks)) return;
+    this.active = Object.assign({}, this.active, {
+      error: null,
+      blocks: this.active.blocks.map(function (b) {
+        return b.blockIndex === blockIndex ? Object.assign({}, b, { draft: draft }) : b;
+      }),
+    });
+    this.notify();
+  },
+  async submit(navigation, prefs, formatError) {
+    const cur = this.active;
+    if (!cur || cur.loading || cur.busy || !Array.isArray(cur.blocks) || cur.blocks.length === 0) return;
+    const hasContent = cur.blocks.some(function (b) { return String(b.draft || '').trim() !== ''; });
+    if (!hasContent) return;
+    this.active = Object.assign({}, cur, { busy: true, error: null });
+    this.notify();
+    try {
+      const result = await mutate({
+        action: 'edit-assistant',
+        sessionId: cur.sessionId,
+        eventSeq: cur.eventSeq,
+        messageId: cur.messageId,
+        blocks: cur.blocks.map(function (b) { return { blockIndex: b.blockIndex, text: b.draft }; }),
+        stopPrevious: !!(prefs && prefs.stopOnEdit),
+        retire: (prefs && prefs.retireMode) || 'purge',
+      });
+      if (result.retiredSessionId) treeStore.bySession.delete(result.retiredSessionId);
+      treeStore.load(result.sessionId);
+      this.active = null;
+      this.notify();
+      openWhenListed(navigation, result.sessionId);
+    } catch (e) {
+      if (this.active && this.active.sessionId === cur.sessionId && this.active.messageId === cur.messageId) {
+        this.active = Object.assign({}, this.active, { busy: false, error: formatError ? formatError(e) : String(e && e.message || e) });
+        this.notify();
+      }
+    }
+  },
+};
+
+function useAssistantEdit() {
+  const [, force] = React.useReducer(function (x) { return x + 1; }, 0);
+  React.useEffect(function () { return assistantEditStore.subscribe(force); }, []);
+  return assistantEditStore.active;
 }
 
 /* ---------------------------------------------------------------- utils -- */
@@ -1216,6 +1338,20 @@ const CSS = [
   '.mtx-preview .mtx-actions{opacity:1!important}',
   '.mtx-set-link{align-self:flex-end;font-size:12px;color:var(--dsw-alias-label-tertiary);text-decoration:none;pointer-events:auto}',
   '.mtx-set-link:hover{color:var(--dsw-alias-label-primary)}',
+
+  /* ---- assistant action button & inline tail editor -------------------- */
+  '.mtx-native-act{width:28px;height:28px;padding:0;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;transition:background 120ms ease,color 120ms ease}',
+  '.mtx-native-act:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
+  '.mtx-native-act[data-active]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-accent-primary,#4b8dff)}',
+  '.mtx-native-act[disabled]{opacity:.4;cursor:default}',
+  '.mtx-asst-editor{width:100%;max-width:760px;box-sizing:border-box;background:color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 10%,var(--dsw-alias-bg-base,Canvas));border:1px solid color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 28%,transparent);border-radius:14px;padding:12px 14px;margin:8px 0 6px;display:flex;flex-direction:column;gap:10px}',
+  '.mtx-asst-block{display:flex;flex-direction:column;gap:4px}',
+  '.mtx-asst-label{font-size:11.5px;font-weight:600;color:var(--dsw-alias-label-tertiary);text-transform:uppercase;letter-spacing:.03em}',
+  '.mtx-asst-textarea{width:100%;min-height:84px;resize:vertical;border:1px solid color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 22%,transparent);border-radius:10px;padding:8px 10px;box-sizing:border-box;outline:none;background:var(--dsw-alias-bg-base,Canvas);color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:22px}',
+  '.mtx-asst-textarea:focus{border-color:var(--dsw-alias-accent-primary,#4b8dff)}',
+  '.mtx-asst-footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}',
+  '.mtx-asst-actions{display:flex;align-items:center;gap:8px;margin-left:auto}',
+  '.mtx-asst-note{font-size:11.5px;color:var(--dsw-alias-label-tertiary)}',
 ].join('');
 
 return {
@@ -1265,6 +1401,21 @@ return {
       en: {
         view: 'Versions',
         edit: 'Edit message',
+        editAssistant: 'Edit reply & thinking',
+        editedAssistant: 'Edited reply on turn {turn}',
+        thinkingBlockLabel: 'Thinking process',
+        replyBlockLabel: 'Reply',
+        loadingAssistant: 'Loading message blocks…',
+        assistantToolCallsUnsupported: 'Steps containing tool calls cannot be edited; only final replies and thinking blocks are editable.',
+        assistantNotePurge: 'Saves by replacing this session cleanly; thinking signatures are dropped.',
+        assistantNoteBranch: 'Creates a branch from before this reply; thinking signatures are dropped.',
+        retireLabel: 'After editing or retrying',
+        retire_purge: 'Delete old session (recommended)',
+        retire_archive: 'Archive old session',
+        retire_keep: 'Keep both as branches',
+        retireHint_purge: 'Deletes the superseded session so sidebar and full-text search stay clean even after many rerolls.',
+        retireHint_archive: 'Archives the superseded session to hide it from the active sidebar; recoverable in the Versions tree, though archived messages still match search.',
+        retireHint_keep: 'Keeps the old session visible alongside the new branch in the sidebar and Versions tree.',
         cancel: 'Cancel',
         send: 'Send',
         save: 'Save',
@@ -1312,6 +1463,21 @@ return {
       zh: {
         view: '版本',
         edit: '编辑消息',
+        editAssistant: '编辑回复与思考链',
+        editedAssistant: '编辑了第 {turn} 轮回复',
+        thinkingBlockLabel: '思考过程 (Thinking)',
+        replyBlockLabel: '回复正文 (Reply)',
+        loadingAssistant: '正在加载消息内容…',
+        assistantToolCallsUnsupported: '暂不支持编辑包含工具调用的步骤，仅支持编辑最终回复与思考链。',
+        assistantNotePurge: '保存后将直接替换当前会话并删除旧会话；修改思考链/回复时会自动移除签名。',
+        assistantNoteBranch: '将在该条回复之前新建分支并丢弃思考签名。',
+        retireLabel: '编辑 / 重试后如何处理原会话',
+        retire_purge: '删除原会话（推荐）',
+        retire_archive: '归档原会话',
+        retire_keep: '保留为分支',
+        retireHint_purge: '直接删除被替换的旧会话，角色扮演高频重 roll 时也不会污染侧栏和全文搜索结果。',
+        retireHint_archive: '自动归档旧会话以隐藏侧栏条目；仍可在版本树恢复，但归档会话仍会被搜索命中。',
+        retireHint_keep: '同时保留旧会话与新分支，适合多路对照和版本树探索。',
         cancel: '取消',
         send: '发送',
         save: '保存',
@@ -1359,6 +1525,21 @@ return {
       ru: {
         view: 'Версии',
         edit: 'Редактировать сообщение',
+        editAssistant: 'Редактировать ответ и размышления',
+        editedAssistant: 'Изменён ответ на ходу {turn}',
+        thinkingBlockLabel: 'Размышления',
+        replyBlockLabel: 'Ответ',
+        loadingAssistant: 'Загрузка содержимого…',
+        assistantToolCallsUnsupported: 'Шаги с вызовами инструментов редактировать нельзя; доступны только итоговые ответы и размышления.',
+        assistantNotePurge: 'Старая сессия будет удалена после сохранения; подписи размышлений сбрасываются.',
+        assistantNoteBranch: 'Создастся ветка перед этим ответом; подписи размышлений сбрасываются.',
+        retireLabel: 'После редактирования или повтора',
+        retire_purge: 'Удалить старую сессию (рекомендуется)',
+        retire_archive: 'Архивировать старую сессию',
+        retire_keep: 'Сохранить обе как ветки',
+        retireHint_purge: 'Удаляет заменённую сессию, чтобы не засорять боковую панель и полнотекстовый поиск.',
+        retireHint_archive: 'Архивирует старую сессию (доступна в дереве версий, но остаётся в результатах поиска).',
+        retireHint_keep: 'Оставляет старую сессию видимой рядом с новой веткой.',
         cancel: 'Отмена',
         send: 'Отправить',
         save: 'Сохранить',
@@ -1662,21 +1843,26 @@ return {
             blockIndex: blockIndex,
             text: draft,
             stopPrevious: prefs.stopOnEdit,
+            retire: prefs.retireMode || 'purge',
           });
-          const currentTree = treeStore.get(sessionId);
-          if (currentTree && Array.isArray(currentTree.versions)) {
-            const newV = {
-              sessionId: result.sessionId,
-              parentSessionId: sessionId,
-              targetTurn: turn,
-              operation: 'edit',
-              createdAt: Date.now(),
-              current: true,
-              onCurrentPath: true,
-              after: draft,
-              turns: [{ turn: turn, text: draft, time: Date.now() }],
-            };
-            treeStore.setTree(result.sessionId, currentTree.versions.concat([newV]));
+          if (result.retiredSessionId) {
+            treeStore.bySession.delete(result.retiredSessionId);
+          } else {
+            const currentTree = treeStore.get(sessionId);
+            if (currentTree && Array.isArray(currentTree.versions)) {
+              const newV = {
+                sessionId: result.sessionId,
+                parentSessionId: sessionId,
+                targetTurn: turn,
+                operation: 'edit',
+                createdAt: Date.now(),
+                current: true,
+                onCurrentPath: true,
+                after: draft,
+                turns: [{ turn: turn, text: draft, time: Date.now() }],
+              };
+              treeStore.setTree(result.sessionId, currentTree.versions.concat([newV]));
+            }
           }
           treeStore.load(result.sessionId);
           setEditing(false);
@@ -1693,22 +1879,30 @@ return {
         setError(null);
         try {
           const result = await mutate({
-            action: 'retry', sessionId: sessionId, turn: turn, stopPrevious: prefs.stopOnEdit,
+            action: 'retry',
+            sessionId: sessionId,
+            turn: turn,
+            stopPrevious: prefs.stopOnEdit,
+            retire: prefs.retireMode || 'purge',
           });
-          const currentTree = treeStore.get(sessionId);
-          if (currentTree && Array.isArray(currentTree.versions)) {
-            const newV = {
-              sessionId: result.sessionId,
-              parentSessionId: sessionId,
-              targetTurn: turn,
-              operation: 'retry',
-              createdAt: Date.now(),
-              current: true,
-              onCurrentPath: true,
-              before: text,
-              turns: [{ turn: turn, text: text, time: Date.now() }],
-            };
-            treeStore.setTree(result.sessionId, currentTree.versions.concat([newV]));
+          if (result.retiredSessionId) {
+            treeStore.bySession.delete(result.retiredSessionId);
+          } else {
+            const currentTree = treeStore.get(sessionId);
+            if (currentTree && Array.isArray(currentTree.versions)) {
+              const newV = {
+                sessionId: result.sessionId,
+                parentSessionId: sessionId,
+                targetTurn: turn,
+                operation: 'retry',
+                createdAt: Date.now(),
+                current: true,
+                onCurrentPath: true,
+                before: text,
+                turns: [{ turn: turn, text: text, time: Date.now() }],
+              };
+              treeStore.setTree(result.sessionId, currentTree.versions.concat([newV]));
+            }
           }
           treeStore.load(result.sessionId);
           openWhenListed(navigation, result.sessionId);
@@ -2020,6 +2214,7 @@ return {
       function cardTitle(n) {
         if (n.deleted) return t('deletedVersion');
         if (n.isRoot) return t('original');
+        if (n.operation === 'edit-assistant') return t('editedAssistant', { turn: n.turn });
         if (n.operation === 'edit') return t('edited', { turn: n.turn });
         if (n.operation === 'retry') return t('retried', { turn: n.turn });
         return t('turn', { turn: n.turn });
@@ -2067,7 +2262,7 @@ return {
               ref: function (el) { if (el) cardEls.current.set(n.id, el); else cardEls.current.delete(n.id); },
             },
               React.createElement('span', { className: 'mtx-card-icon' },
-                n.deleted ? '∅' : n.isRoot ? '●' : (n.operation === 'retry' ? '↻' : (n.operation === 'edit' ? '✎' : '💬'))),
+                n.deleted ? '∅' : n.isRoot ? '●' : (n.operation === 'retry' ? '↻' : (n.operation === 'edit' || n.operation === 'edit-assistant' ? '✎' : '💬'))),
               React.createElement('span', { className: 'mtx-card-main' },
                 React.createElement('span', { className: 'mtx-card-title' }, cardTitle(n)),
                 React.createElement('span', { className: 'mtx-card-sub' }, sub)
@@ -2149,6 +2344,18 @@ return {
           checked: prefs.stopOnEdit,
           onChange: function (e) { prefsStore.set({ stopOnEdit: e.target.checked }); },
         }),
+        React.createElement('div', { className: 'mtx-set-row' },
+          React.createElement('span', { className: 'mtx-set-label' }, t('retireLabel')),
+          React.createElement('select', {
+            className: 'mtx-select', value: prefs.retireMode, 'aria-label': t('retireLabel'),
+            onChange: function (e) { prefsStore.set({ retireMode: e.target.value }); },
+          },
+            RETIRE_MODES.map(function (mode) {
+              return React.createElement('option', { key: mode, value: mode }, t('retire_' + mode));
+            })
+          )
+        ),
+        React.createElement('div', { className: 'mtx-set-hint' }, t('retireHint_' + prefs.retireMode)),
         React.createElement('div', { className: 'mtx-preview' },
           React.createElement('div', { className: 'mtx-row' },
             React.createElement('div', { className: 'mtx-line' },
@@ -2185,6 +2392,82 @@ return {
       );
     }
 
+    function AssistantEditAction(props) {
+      const sessionId = props.sessionId;
+      const messageId = props.messageId;
+      const prefs = usePrefs();
+      const editState = useAssistantEdit();
+      const list = useSessionList();
+      const summary = sessionId !== undefined ? list.byId[sessionId] : undefined;
+      const running = !!(summary && summary.running);
+      if (sessionId === undefined || !messageId) return null;
+      const active = !!(editState && editState.sessionId === sessionId && editState.messageId === messageId);
+      const disabled = (running && !prefs.stopOnEdit) || !!(editState && editState.busy);
+      return React.createElement('button', {
+        type: 'button',
+        className: 'mtx-native-act',
+        title: t('editAssistant'),
+        'aria-label': t('editAssistant'),
+        'data-active': active || undefined,
+        'data-action-ongoing': active || undefined,
+        disabled: disabled,
+        onClick: function () { assistantEditStore.open(sessionId, messageId); },
+      }, PencilIcon());
+    }
+
+    function AssistantTailEditor(props) {
+      const sessionId = props.sessionId;
+      const rawTurn = props.turn;
+      const turn = typeof rawTurn === 'number' ? rawTurn : (rawTurn && typeof rawTurn.turn === 'number' ? rawTurn.turn : undefined);
+      const prefs = usePrefs();
+      const editState = useAssistantEdit();
+      if (!editState || editState.sessionId !== sessionId || typeof editState.turn !== 'number' || editState.turn !== turn) {
+        return null;
+      }
+      const errText = editState.error === 'tool-calls-unsupported'
+        ? t('assistantToolCallsUnsupported')
+        : editState.error;
+      const canSave = !editState.loading && !editState.busy && editState.error !== 'tool-calls-unsupported'
+        && Array.isArray(editState.blocks) && editState.blocks.some(function (b) { return String(b.draft || '').trim() !== ''; });
+      const handleSubmit = function () {
+        if (canSave) assistantEditStore.submit(navigation, prefs, operationError);
+      };
+      return React.createElement('div', { className: 'mtx-asst-editor' },
+        editState.loading ? React.createElement('div', { className: 'mtx-asst-note' }, t('loadingAssistant')) : null,
+        Array.isArray(editState.blocks) ? editState.blocks.map(function (b) {
+          const label = b.type === 'reasoning' ? t('thinkingBlockLabel') : t('replyBlockLabel');
+          return React.createElement('div', { key: b.blockIndex, className: 'mtx-asst-block' },
+            React.createElement('span', { className: 'mtx-asst-label' }, label),
+            React.createElement('textarea', {
+              className: 'mtx-asst-textarea',
+              value: b.draft,
+              disabled: editState.busy,
+              onChange: function (e) { assistantEditStore.updateDraft(b.blockIndex, e.target.value); },
+              onKeyDown: function (e) {
+                if (e.key === 'Escape') assistantEditStore.close();
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleSubmit();
+              },
+            })
+          );
+        }) : null,
+        errText ? React.createElement('div', { className: 'mtx-error' }, errText) : null,
+        React.createElement('div', { className: 'mtx-asst-footer' },
+          React.createElement('span', { className: 'mtx-asst-note' },
+            t((prefs.retireMode || 'purge') === 'purge' ? 'assistantNotePurge' : 'assistantNoteBranch')),
+          React.createElement('div', { className: 'mtx-asst-actions' },
+            React.createElement('button', {
+              type: 'button', className: 'mtx-btn', disabled: editState.busy,
+              onClick: function () { assistantEditStore.close(); },
+            }, t('cancel')),
+            React.createElement('button', {
+              type: 'button', className: 'mtx-btn', 'data-primary': '', disabled: !canSave,
+              onClick: handleSubmit,
+            }, t('save'))
+          )
+        )
+      );
+    }
+
     slots.inject('settings.section', function () {
       return slots.register(
         { name: 'settings.section', id: 'message-tree', order: 210, label: function () { return t('nav'); } },
@@ -2218,6 +2501,32 @@ return {
         },
         VersionsView
       );
+    });
+
+    // Attach non-shadowing assistant-reply & thinking-chain editing controls
+    // via official list slots on finalized turns.
+    slots.inject('conversation.chat.assistant-actions', function () {
+      try {
+        return slots.register(
+          { name: 'conversation.chat.assistant-actions', id: 'message-tree-edit' },
+          AssistantEditAction
+        );
+      } catch (e) {
+        console.warn('[dsh-plugin-message-edit] Failed to register assistant action button.', e);
+        return function () {};
+      }
+    });
+
+    slots.inject('conversation.chat.turnTail', function () {
+      try {
+        return slots.register(
+          { name: 'conversation.chat.turnTail', id: 'message-tree-assistant-editor' },
+          AssistantTailEditor
+        );
+      } catch (e) {
+        console.warn('[dsh-plugin-message-edit] Failed to register assistant inline editor.', e);
+        return function () {};
+      }
     });
   }
 };

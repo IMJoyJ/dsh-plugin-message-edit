@@ -8,7 +8,7 @@ English | [简体中文](README.md)
 [![dsh](https://img.shields.io/badge/dsh-0.2.3--alpha.3-4b8dff)](https://github.com/deepseek-ai/deepseek-harness)
 [![stars](https://img.shields.io/github/stars/SpookySandwich/dsh-plugin-message-edit?style=flat&label=stars)](https://github.com/SpookySandwich/dsh-plugin-message-edit/stargazers)
 
-Edit a message you already sent and the conversation **rewinds and branches** from that point, the way ChatGPT, Claude and DeepSeek all do it. The old version is not overwritten — a `‹ 2/4 ›` counter appears under the bubble, and a Versions tab draws the whole tree.
+Edit any past **user prompt** or **assistant reply / thinking process** and the conversation truncates right before that message, creates a clean replacement session under DSH rules, switches straight to it, and by default **deletes the old session** (configurable to archive or keep as branches). When branches are kept, a `‹ 2/4 ›` counter appears and the **Versions** tab renders the full branch graph.
 
 ![demo](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/master/assets/demo.gif)
 
@@ -20,7 +20,7 @@ No matter how deeply conversations diverge or how many times prompts are edited,
 
 ## What it does
 
-- **Edit and branch.** Revise a past prompt and send: a new branch regenerates from the full context *before* that turn. This is a true rewind, not a fork that continues from the end. The branch keeps the conversation's model, reasoning effort, agent preset and **agent teamwork** setting. When the message and the history before it no longer fit the model's context window, the editor says so and suggests an earlier message instead of creating a branch that could never reply.
+- **Edit prompts, assistant replies & thinking chains.** Revise a past user prompt or edit an assistant response and its thinking block directly with full context *before* that message. Editing a prompt regenerates a fresh answer; editing an assistant reply/thinking chain applies immediately and strips provider-bound thinking signatures so multi-turn continuation stays compatible across providers. Choose after-edit handling under **Settings → Message Edit**: **Delete old session** (default, keeps sidebar & full-text search clean across frequent RP rerolls), **Archive old session**, or **Keep both as branches**. Keeps model, reasoning effort, agent preset and **agent teamwork** settings. If history exceeds the context window, the editor explains why before branching.
 - **Version counter.** When a message has alternatives, `‹ n/m ›` appears beneath it. The arrows move between them instantaneously.
 - **Version tree.** A **Versions** tab lays the branches out as a graph you can pan, zoom and drag. The current path is highlighted; click any node to jump to that conversation.
 - **Zero-flicker instant switching.** Family-aware SWR client caching enables 0ms version switching and graph navigation without indicator flicker or loading delays.
