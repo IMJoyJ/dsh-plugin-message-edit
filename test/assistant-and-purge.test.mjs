@@ -259,7 +259,7 @@ test('inspect=assistant and edit-assistant support reasoning + text edits, clear
   assert.equal(emptyRejected.json.code, 'empty-text');
 });
 
-test('edit-assistant refuses steps containing tool calls', async () => {
+test('edit-assistant supports preserveFollowing on steps with tool calls while refusing truncation', async () => {
   const h = createHostHarness();
   const toolRec = h.makeRecord('s-tools', []);
   h.append(toolRec, 'request/header', { header: { config: { provider: 'deepseek', model: 'deepseek-reasoner' } } });
@@ -274,11 +274,19 @@ test('edit-assistant refuses steps containing tool calls', async () => {
     message: {
       id: 'a-tool',
       role: 'assistant',
+      source: { kind: 'model', provider: 'deepseek', model: 'deepseek-reasoner', replayState: { sig: 'old' } },
       content: [
+        { type: 'reasoning', text: 'Initial thought' },
         { type: 'text', text: 'Checking...' },
-        { type: 'tool-call', id: 'tc1', name: 'read_file', input: {} },
+        { type: 'tool-call', id: 'tc1', name: 'read', arguments: '{"file_path":"a.txt"}' },
       ],
     },
+  });
+  h.append(toolRec, 'tool/call', { turn: 1, step: 1, callId: 'tc1', name: 'read', arguments: '{"file_path":"a.txt"}' });
+  h.append(toolRec, 'tool/result', {
+    turn: 1,
+    step: 1,
+    message: { id: 'tr1', role: 'tool', toolCallId: 'tc1', source: { kind: 'tool', callId: 'tc1' }, isError: false, content: [{ type: 'text', text: 'file body' }] },
   });
   h.append(toolRec, 'step/end', { turn: 1, step: 1 });
   h.append(toolRec, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
@@ -288,14 +296,38 @@ test('edit-assistant refuses steps containing tool calls', async () => {
   assert.equal(inspected.status, 200);
   assert.equal(inspected.json.hasToolCalls, true);
 
+  // Truncating a step with tool calls must still be refused so no dangling tool-call is created.
   const denied = await h.invoke('POST', '/message-tree', {
     action: 'edit-assistant',
     sessionId: 's-tools',
     messageId: 'a-tool',
-    blocks: [{ blockIndex: 0, text: 'Changed' }],
+    preserveFollowing: false,
+    blocks: [{ blockIndex: 1, text: 'Changed' }],
   });
   assert.equal(denied.status, 409);
   assert.equal(denied.json.code, 'invalid-target');
+
+  // Preserving following history edits reasoning/text in place while keeping tool-call & tool/result intact.
+  const allowed = await h.invoke('POST', '/message-tree', {
+    action: 'edit-assistant',
+    sessionId: 's-tools',
+    messageId: 'a-tool',
+    retire: 'keep',
+    blocks: [
+      { blockIndex: 0, text: 'Refined intermediate thought' },
+      { blockIndex: 1, text: '   ' },
+    ],
+  });
+  assert.equal(allowed.status, 200, JSON.stringify(allowed.json));
+  const editedRec = h.records.get(allowed.json.sessionId);
+  const editedAsst = editedRec.events.find((e) => e.type === 'assistant/message');
+  assert.equal(editedAsst.data.message.source.replayState, undefined);
+  assert.deepEqual(editedAsst.data.message.content, [
+    { type: 'reasoning', text: 'Refined intermediate thought' },
+    { type: 'tool-call', id: 'tc1', name: 'read', arguments: '{"file_path":"a.txt"}' },
+  ]);
+  const keptResult = editedRec.events.find((e) => e.type === 'tool/result');
+  assert.equal(keptResult.data.message.content[0].text, 'file body');
 });
 
 test('default retire="purge" disposes live agent, removes source, and omits parentSession to prevent ghost bloat; surviving sibling keeps bridge', async () => {

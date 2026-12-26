@@ -821,6 +821,34 @@ async function mutate(operation) {
   return body;
 }
 
+function parseJsonObjectDraft(text) {
+  if (typeof text !== 'string') return { ok: false, message: 'invalid-json' };
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    return { ok: false, message: String((e && e.message) || e) };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, message: 'not-object' };
+  }
+  return { ok: true, parsed: parsed, canonical: JSON.stringify(parsed) };
+}
+
+function formatJsonObjectForEditor(raw) {
+  const res = parseJsonObjectDraft(raw);
+  return res.ok ? JSON.stringify(res.parsed, null, 2) : String(raw == null ? '{}' : raw);
+}
+
+function estimateClientTokens(text) {
+  if (typeof text !== 'string' || text.length === 0) return 0;
+  let units = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    units += text.charCodeAt(i) > 0x2e7f ? 0.67 : 0.25;
+  }
+  return Math.max(1, Math.ceil(units));
+}
+
 const assistantEditStore = {
   active: null,
   listeners: [],
@@ -842,20 +870,35 @@ const assistantEditStore = {
     this.active = null;
     this.notify();
   },
-  async open(sessionId, messageId) {
+  async open(sessionId, messageId, options) {
     if (!sessionId || !messageId) return;
+    const inlineStep = !!(options && options.inlineStep);
+    const reqEventSeq = options && typeof options.eventSeq === 'number' ? options.eventSeq : undefined;
     if (this.active && this.active.sessionId === sessionId && this.active.messageId === messageId) {
       this.close();
       return;
     }
+    toolEditStore.close();
     const g = realGlobal();
     if (!g || typeof g.fetch !== 'function') return;
     const token = { sessionId, messageId };
-    this.active = { sessionId, messageId, turn: null, eventSeq: null, loading: true, busy: false, error: null, blocks: [] };
+    this.active = {
+      sessionId,
+      messageId,
+      turn: null,
+      eventSeq: reqEventSeq !== undefined ? reqEventSeq : null,
+      inlineStep: inlineStep,
+      hasToolCalls: false,
+      loading: true,
+      busy: false,
+      error: null,
+      blocks: [],
+    };
     this.notify();
     try {
       const url = ROUTE + '?inspect=assistant&sessionId=' + encodeURIComponent(sessionId)
-        + '&messageId=' + encodeURIComponent(messageId);
+        + '&messageId=' + encodeURIComponent(messageId)
+        + (reqEventSeq !== undefined ? '&eventSeq=' + encodeURIComponent(String(reqEventSeq)) : '');
       const res = await g.fetch(url, { cache: 'no-store' });
       const data = await res.json().catch(function () { return {}; });
       if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
@@ -865,10 +908,12 @@ const assistantEditStore = {
         messageId,
         turn: data.turn,
         eventSeq: data.eventSeq,
+        inlineStep: inlineStep,
+        hasToolCalls: !!data.hasToolCalls,
         shadowedByCompaction: !!data.shadowedByCompaction,
         loading: false,
         busy: false,
-        error: data.hasToolCalls ? 'tool-calls-unsupported' : null,
+        error: null,
         blocks: Array.isArray(data.blocks)
           ? data.blocks.map(function (b) { return { blockIndex: b.blockIndex, type: b.type, text: b.text, draft: b.text }; })
           : [],
@@ -893,7 +938,7 @@ const assistantEditStore = {
   async submit(navigation, prefs, formatError) {
     const cur = this.active;
     if (!cur || cur.loading || cur.busy || !Array.isArray(cur.blocks) || cur.blocks.length === 0) return;
-    const hasContent = cur.blocks.some(function (b) { return String(b.draft || '').trim() !== ''; });
+    const hasContent = cur.hasToolCalls || cur.blocks.some(function (b) { return String(b.draft || '').trim() !== ''; });
     if (!hasContent) return;
     this.active = Object.assign({}, cur, { busy: true, error: null });
     this.notify();
@@ -926,6 +971,288 @@ function useAssistantEdit() {
   const [, force] = React.useReducer(function (x) { return x + 1; }, 0);
   React.useEffect(function () { return assistantEditStore.subscribe(force); }, []);
   return assistantEditStore.active;
+}
+
+function evaluateToolEditState(cur) {
+  if (!cur || cur.loading) {
+    return {
+      nameValid: false,
+      nameChanged: false,
+      argsTouched: false,
+      argsValid: true,
+      argsCanonical: null,
+      callChanged: false,
+      resultChanged: false,
+      isErrorChanged: false,
+      hasChanges: false,
+      draftTokens: 0,
+    };
+  }
+  const trimmedName = String(cur.nameDraft || '').trim();
+  const nameValid = trimmedName.length > 0;
+  const nameChanged = nameValid && trimmedName !== cur.origName;
+  const argsTouched = cur.argumentsDraft !== cur.initialFormattedArguments;
+  let argsValid = true;
+  let argsCanonical = null;
+  let argsChanged = false;
+  if (argsTouched) {
+    const parsed = parseJsonObjectDraft(cur.argumentsDraft);
+    argsValid = parsed.ok;
+    if (parsed.ok) {
+      argsCanonical = parsed.canonical;
+      argsChanged = parsed.canonical !== cur.rawArguments;
+    }
+  }
+  const callChanged = nameChanged || argsChanged;
+  let resultChanged = false;
+  let resultTextForTokens = '';
+  if (cur.hasResult) {
+    if (Array.isArray(cur.resultBlocks) && cur.resultBlocks.length > 0) {
+      for (let i = 0; i < cur.resultBlocks.length; i++) {
+        const blk = cur.resultBlocks[i];
+        if (blk.draft !== blk.text) resultChanged = true;
+        resultTextForTokens += (resultTextForTokens ? '\n' : '') + String(blk.draft || '');
+      }
+    } else {
+      resultTextForTokens = String(cur.singleResultDraft || '');
+      if (resultTextForTokens !== '') resultChanged = true;
+    }
+  }
+  const isErrorChanged = !!cur.hasResult && cur.isErrorDraft !== cur.origIsError;
+  const hasChanges = callChanged || resultChanged || isErrorChanged || !!cur.prunedByResultPruner;
+  const effectiveArgsText = argsChanged && argsCanonical !== null ? argsCanonical : cur.rawArguments;
+  const callTokens = effectiveArgsText ? estimateClientTokens(trimmedName + '\n' + effectiveArgsText) : 0;
+  const resTokens = resultTextForTokens ? estimateClientTokens(resultTextForTokens) : 0;
+  return {
+    nameValid: nameValid,
+    nameChanged: nameChanged,
+    argsTouched: argsTouched,
+    argsValid: argsValid,
+    argsCanonical: argsCanonical,
+    callChanged: callChanged,
+    resultChanged: resultChanged,
+    isErrorChanged: isErrorChanged,
+    hasChanges: hasChanges,
+    draftTokens: callTokens + resTokens,
+  };
+}
+
+const toolEditStore = {
+  active: null,
+  listeners: [],
+  notify() {
+    for (let i = 0; i < this.listeners.length; i++) {
+      try { this.listeners[i](); } catch (e) {}
+    }
+  },
+  subscribe(fn) {
+    const listeners = this.listeners;
+    listeners.push(fn);
+    return function () {
+      const at = listeners.indexOf(fn);
+      if (at !== -1) listeners.splice(at, 1);
+    };
+  },
+  close() {
+    if (this.active === null) return;
+    this.active = null;
+    this.notify();
+  },
+  async open(sessionId, callId) {
+    if (!sessionId || !callId) return;
+    if (this.active && this.active.sessionId === sessionId && this.active.callId === callId) {
+      this.close();
+      return;
+    }
+    assistantEditStore.close();
+    const g = realGlobal();
+    if (!g || typeof g.fetch !== 'function') return;
+    const token = { sessionId, callId };
+    this.active = {
+      sessionId,
+      callId,
+      turn: null,
+      step: null,
+      loading: true,
+      busy: false,
+      error: null,
+      origName: '',
+      nameDraft: '',
+      rawArguments: '{}',
+      initialFormattedArguments: '{}',
+      argumentsDraft: '{}',
+      hasResult: false,
+      origIsError: false,
+      isErrorDraft: false,
+      resultBlocks: [],
+      singleResultDraft: '',
+      nonTextBlockCount: 0,
+      imageBlockCount: 0,
+      prunedByResultPruner: false,
+      shadowedByCompaction: false,
+      estimatedBeforeTokens: 0,
+    };
+    this.notify();
+    try {
+      const url = ROUTE + '?inspect=tool&sessionId=' + encodeURIComponent(sessionId)
+        + '&callId=' + encodeURIComponent(callId);
+      const res = await g.fetch(url, { cache: 'no-store' });
+      const data = await res.json().catch(function () { return {}; });
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      if (!this.active || this.active.sessionId !== token.sessionId || this.active.callId !== token.callId) return;
+      const rawArgs = typeof data.arguments === 'string' ? data.arguments : '{}';
+      const formattedArgs = formatJsonObjectForEditor(rawArgs);
+      const resultBlocks = Array.isArray(data.resultBlocks)
+        ? data.resultBlocks.map(function (b) { return { blockIndex: b.blockIndex, type: 'text', text: b.text, draft: b.text }; })
+        : [];
+      const callTok = typeof data.estimatedCallTokens === 'number'
+        ? data.estimatedCallTokens
+        : estimateClientTokens(String(data.name || '') + '\n' + rawArgs);
+      const resTok = typeof data.estimatedActiveResultTokens === 'number'
+        ? data.estimatedActiveResultTokens
+        : (typeof data.estimatedResultTokens === 'number' ? data.estimatedResultTokens : 0);
+      this.active = {
+        sessionId,
+        callId,
+        turn: data.turn,
+        step: data.step,
+        loading: false,
+        busy: false,
+        error: null,
+        origName: String(data.name || ''),
+        nameDraft: String(data.name || ''),
+        rawArguments: rawArgs,
+        initialFormattedArguments: formattedArgs,
+        argumentsDraft: formattedArgs,
+        hasResult: !!data.hasResult,
+        origIsError: !!data.isError,
+        isErrorDraft: !!data.isError,
+        resultBlocks: resultBlocks,
+        singleResultDraft: '',
+        nonTextBlockCount: Number(data.nonTextBlockCount || 0),
+        imageBlockCount: Number(data.imageBlockCount || 0),
+        prunedByResultPruner: !!data.prunedByResultPruner,
+        shadowedByCompaction: !!data.shadowedByCompaction,
+        estimatedBeforeTokens: callTok + resTok,
+      };
+      this.notify();
+    } catch (e) {
+      if (!this.active || this.active.sessionId !== token.sessionId || this.active.callId !== token.callId) return;
+      this.active = Object.assign({}, this.active, { loading: false, error: String((e && e.message) || e) });
+      this.notify();
+    }
+  },
+  updateName(name) {
+    if (!this.active) return;
+    this.active = Object.assign({}, this.active, { nameDraft: name, error: null });
+    this.notify();
+  },
+  updateArguments(text) {
+    if (!this.active) return;
+    this.active = Object.assign({}, this.active, { argumentsDraft: text, error: null });
+    this.notify();
+  },
+  formatArguments(invalidMsg) {
+    if (!this.active) return;
+    const parsed = parseJsonObjectDraft(this.active.argumentsDraft);
+    if (!parsed.ok) {
+      this.active = Object.assign({}, this.active, { error: invalidMsg });
+      this.notify();
+      return;
+    }
+    this.active = Object.assign({}, this.active, {
+      argumentsDraft: JSON.stringify(parsed.parsed, null, 2),
+      error: null,
+    });
+    this.notify();
+  },
+  updateResultBlock(blockIndex, draft) {
+    if (!this.active || !Array.isArray(this.active.resultBlocks)) return;
+    this.active = Object.assign({}, this.active, {
+      error: null,
+      resultBlocks: this.active.resultBlocks.map(function (b) {
+        return b.blockIndex === blockIndex ? Object.assign({}, b, { draft: draft }) : b;
+      }),
+    });
+    this.notify();
+  },
+  updateSingleResult(draft) {
+    if (!this.active) return;
+    this.active = Object.assign({}, this.active, { singleResultDraft: draft, error: null });
+    this.notify();
+  },
+  toggleIsError(checked) {
+    if (!this.active) return;
+    this.active = Object.assign({}, this.active, { isErrorDraft: !!checked, error: null });
+    this.notify();
+  },
+  omitOutput() {
+    if (!this.active || !this.active.hasResult) return;
+    if (Array.isArray(this.active.resultBlocks) && this.active.resultBlocks.length > 0) {
+      this.active = Object.assign({}, this.active, {
+        error: null,
+        resultBlocks: this.active.resultBlocks.map(function (b, idx) {
+          return Object.assign({}, b, { draft: idx === 0 ? '[omitted]' : '' });
+        }),
+      });
+    } else {
+      this.active = Object.assign({}, this.active, { error: null, singleResultDraft: '[omitted]' });
+    }
+    this.notify();
+  },
+  async submit(navigation, prefs, formatError) {
+    const cur = this.active;
+    if (!cur || cur.loading || cur.busy) return;
+    const evalState = evaluateToolEditState(cur);
+    if (!evalState.nameValid || !evalState.argsValid || !evalState.hasChanges) return;
+    const payload = {
+      action: 'edit-tool',
+      sessionId: cur.sessionId,
+      callId: cur.callId,
+      stopPrevious: !!(prefs && prefs.stopOnEdit),
+      retire: (prefs && prefs.retireMode) || 'purge',
+    };
+    if (evalState.nameChanged) payload.name = String(cur.nameDraft || '').trim();
+    if (evalState.argsTouched && evalState.argsCanonical !== null && evalState.argsCanonical !== cur.rawArguments) {
+      payload.arguments = evalState.argsCanonical;
+    }
+    if (cur.hasResult) {
+      if (evalState.isErrorChanged) payload.isError = cur.isErrorDraft;
+      if (Array.isArray(cur.resultBlocks) && cur.resultBlocks.length > 0) {
+        if (evalState.resultChanged || cur.prunedByResultPruner) {
+          payload.resultBlocks = cur.resultBlocks.map(function (b) {
+            return { blockIndex: b.blockIndex, text: b.draft };
+          });
+        }
+      } else if (evalState.resultChanged) {
+        payload.resultText = cur.singleResultDraft;
+      }
+    }
+    this.active = Object.assign({}, cur, { busy: true, error: null });
+    this.notify();
+    try {
+      const result = await mutate(payload);
+      if (result.retiredSessionId) treeStore.bySession.delete(result.retiredSessionId);
+      treeStore.load(result.sessionId);
+      this.active = null;
+      this.notify();
+      openWhenListed(navigation, result.sessionId);
+    } catch (e) {
+      if (this.active && this.active.sessionId === cur.sessionId && this.active.callId === cur.callId) {
+        this.active = Object.assign({}, this.active, {
+          busy: false,
+          error: formatError ? formatError(e) : String(e && e.message || e),
+        });
+        this.notify();
+      }
+    }
+  },
+};
+
+function useToolEdit() {
+  const [, force] = React.useReducer(function (x) { return x + 1; }, 0);
+  React.useEffect(function () { return toolEditStore.subscribe(force); }, []);
+  return toolEditStore.active;
 }
 
 /* ---------------------------------------------------------------- utils -- */
@@ -1085,6 +1412,7 @@ function buildTurnTree(versions, currentSessionId) {
           turn: targetTurn,
           parentId: parentId,
           operation: v.operation || 'edit',
+          toolName: v.toolName,
           text: v.after || v.before || '',
           time: v.createdAt || 0,
           current: isCurrentSession,
@@ -1107,6 +1435,7 @@ function buildTurnTree(versions, currentSessionId) {
             turn: turnNum,
             parentId: parentId,
             operation: isForkTurn ? v.operation : undefined,
+            toolName: isForkTurn ? v.toolName : undefined,
             text: t.text || (isForkTurn ? (v.after || v.before || '') : ''),
             time: t.time || v.createdAt,
             current: isCurrentSession,
@@ -1365,6 +1694,31 @@ const CSS = [
   '.mtx-comp-tools{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
   '.mtx-comp-textarea{width:100%;min-height:260px;resize:vertical;border:1px solid color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 24%,transparent);border-radius:10px;padding:10px 12px;box-sizing:border-box;outline:none;background:var(--dsw-alias-bg-base,Canvas);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:20px}',
   '.mtx-comp-textarea:focus{border-color:var(--dsw-alias-accent-primary,#4b8dff)}',
+
+  /* ---- tool-call & intermediate-step inline editing -------------------- */
+  '.mtx-tool-wrap,.mtx-step-wrap{position:relative}',
+  '.mtx-tool-edit-btn,.mtx-step-edit-btn{position:absolute;top:1px;right:2px;z-index:2;width:22px;height:22px;padding:0;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:6px;background:color-mix(in srgb,var(--dsw-alias-bg-base,Canvas) 88%,transparent);color:var(--dsw-alias-label-tertiary);cursor:pointer;opacity:0;transition:opacity 120ms ease,background 120ms ease,color 120ms ease}',
+  '.mtx-tool-wrap:hover>.mtx-tool-edit-btn,.mtx-tool-wrap:focus-within>.mtx-tool-edit-btn,.mtx-tool-edit-btn[data-active],.mtx-step-wrap:hover>.mtx-step-edit-btn,.mtx-step-wrap:focus-within>.mtx-step-edit-btn,.mtx-step-edit-btn[data-active]{opacity:1}',
+  'html[data-mtx-style=deepseek] .mtx-tool-edit-btn,html[data-mtx-style=deepseek] .mtx-step-edit-btn{opacity:.55}',
+  'html[data-mtx-style=deepseek] .mtx-tool-wrap:hover>.mtx-tool-edit-btn,html[data-mtx-style=deepseek] .mtx-tool-edit-btn[data-active],html[data-mtx-style=deepseek] .mtx-step-wrap:hover>.mtx-step-edit-btn,html[data-mtx-style=deepseek] .mtx-step-edit-btn[data-active]{opacity:1}',
+  '.mtx-tool-edit-btn:hover,.mtx-step-edit-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
+  '.mtx-tool-edit-btn[data-active],.mtx-step-edit-btn[data-active]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-accent-primary,#4b8dff)}',
+  '.mtx-tool-edit-btn[disabled],.mtx-step-edit-btn[disabled]{opacity:.35;cursor:default}',
+  '.mtx-tool-editor{width:100%;max-width:760px;box-sizing:border-box;background:color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 10%,var(--dsw-alias-bg-base,Canvas));border:1px solid color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 28%,transparent);border-radius:14px;padding:12px 14px;margin:6px 0 8px;display:flex;flex-direction:column;gap:10px}',
+  '.mtx-tool-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+  '.mtx-tool-name{min-width:120px;max-width:260px;flex:0 1 200px;border:1px solid color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 24%,transparent);border-radius:8px;padding:4px 8px;background:var(--dsw-alias-bg-base,Canvas);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;outline:none}',
+  '.mtx-tool-name:focus{border-color:var(--dsw-alias-accent-primary,#4b8dff)}',
+  '.mtx-tool-sec-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+  '.mtx-tool-sec-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+  '.mtx-tool-mini-btn{padding:2px 8px;border-radius:999px;border:1px solid color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 30%,transparent);background:transparent;font:inherit;font-size:11.5px;color:var(--dsw-alias-label-secondary);cursor:pointer}',
+  '.mtx-tool-mini-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
+  '.mtx-tool-mini-btn[disabled]{opacity:.45;cursor:default}',
+  '.mtx-tool-check{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--dsw-alias-label-secondary);cursor:pointer;user-select:none}',
+  '.mtx-tool-check[data-error]{color:var(--dsw-alias-status-error,#e5484d)}',
+  '.mtx-tool-textarea{width:100%;min-height:92px;resize:vertical;border:1px solid color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 22%,transparent);border-radius:10px;padding:8px 10px;box-sizing:border-box;outline:none;background:var(--dsw-alias-bg-base,Canvas);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:19px}',
+  '.mtx-tool-textarea:focus{border-color:var(--dsw-alias-accent-primary,#4b8dff)}',
+  '.mtx-tool-textarea[data-invalid]{border-color:var(--dsw-alias-status-error,#e5484d)}',
+  '.mtx-tool-badge-warn{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;line-height:16px;background:color-mix(in srgb,#f59e0b 18%,transparent);color:#d97706}',
 ].join('');
 
 return {
@@ -1412,6 +1766,25 @@ return {
     const I18N_NS = 'dsh-plugin-message-tree';
     const I18N = {
       en: {
+        editStep: 'Edit step thinking & text',
+        editTool: 'Edit tool call',
+        editedTool: 'Edited tool call on turn {turn}',
+        editedToolNamed: 'Edited {tool} on turn {turn}',
+        loadingTool: 'Loading tool call record…',
+        toolNameLabel: 'Tool name',
+        toolArgsLabel: 'Arguments (JSON)',
+        toolFormatJson: 'Format JSON',
+        toolInvalidJson: 'Arguments must be a valid JSON object.',
+        toolResultLabel: 'Tool output',
+        toolResultPartLabel: 'Tool output #{index}',
+        toolMarkError: 'Mark as error',
+        toolOmitOutput: 'Replace with [omitted]',
+        toolPrunedBadge: 'Pruned in context',
+        toolPrunedHint: 'This tool output was pruned in model context. Saving updates both the full record and what the model reads.',
+        toolNonTextKept: '{count} non-text block(s) kept as-is',
+        toolNotePurge: 'Saves in place while keeping all subsequent turns (replaces old session). Editing call name or arguments drops that step\'s signature.',
+        toolNoteBranch: 'Saves as a new branch while keeping all subsequent turns. Editing call name or arguments drops that step\'s signature.',
+        toolNoResult: 'No recorded tool output for this call; only call name and arguments can be edited.',
         view: 'Versions',
         edit: 'Edit message',
         editAssistant: 'Edit reply & thinking',
@@ -1484,6 +1857,25 @@ return {
         previewUser: 'Rewrite this paragraph to be more concise.',
       },
       zh: {
+        editStep: '编辑此步骤思考链与正文',
+        editTool: '编辑工具调用',
+        editedTool: '编辑了第 {turn} 轮工具调用',
+        editedToolNamed: '编辑了第 {turn} 轮工具 {tool}',
+        loadingTool: '正在加载工具调用记录…',
+        toolNameLabel: '工具名称',
+        toolArgsLabel: '调用参数 (JSON)',
+        toolFormatJson: '格式化 JSON',
+        toolInvalidJson: '调用参数必须是合法的 JSON 对象。',
+        toolResultLabel: '工具输出',
+        toolResultPartLabel: '工具输出 #{index}',
+        toolMarkError: '标记为失败',
+        toolOmitOutput: '精简为 [omitted]',
+        toolPrunedBadge: '上下文已裁剪',
+        toolPrunedHint: '此工具输出在模型上下文中曾被自动裁剪：保存后将同步更新完整记录与模型实际读取的内容。',
+        toolNonTextKept: '{count} 个非文本内容块将原样保留',
+        toolNotePurge: '保存修改并保留后续全部对话（同时清理旧会话）；仅修改工具名或参数时会移除该步骤签名。',
+        toolNoteBranch: '新建分支保存修改并保留后续全部对话；仅修改工具名或参数时会移除该步骤签名。',
+        toolNoResult: '该工具调用没有对应的执行结果记录，仅支持编辑工具名称与参数。',
         view: '版本',
         edit: '编辑消息',
         editAssistant: '编辑回复与思考链',
@@ -1556,6 +1948,25 @@ return {
         previewUser: '把这段话改写得更简洁一些。',
       },
       ru: {
+        editStep: 'Редактировать размышления и текст шага',
+        editTool: 'Редактировать вызов инструмента',
+        editedTool: 'Изменён вызов инструмента на ходе {turn}',
+        editedToolNamed: 'Изменён инструмент {tool} на ходе {turn}',
+        loadingTool: 'Загрузка записи вызова инструмента…',
+        toolNameLabel: 'Имя инструмента',
+        toolArgsLabel: 'Аргументы (JSON)',
+        toolFormatJson: 'Форматировать JSON',
+        toolInvalidJson: 'Аргументы должны быть корректным JSON-объектом.',
+        toolResultLabel: 'Вывод инструмента',
+        toolResultPartLabel: 'Вывод инструмента #{index}',
+        toolMarkError: 'Отметить как ошибку',
+        toolOmitOutput: 'Заменить на [omitted]',
+        toolPrunedBadge: 'Сокращено в контексте',
+        toolPrunedHint: 'Этот вывод инструмента был сокращён в контексте модели. Сохранение обновит и полную запись, и контекст модели.',
+        toolNonTextKept: 'Нетекстовых блоков сохранено как есть: {count}',
+        toolNotePurge: 'Сохраняет правки с сохранением последующих ходов (удаляя старую сессию); изменение имени или аргументов сбрасывает подпись шага.',
+        toolNoteBranch: 'Сохраняет правки в новой ветке с сохранением последующих ходов; изменение имени или аргументов сбрасывает подпись шага.',
+        toolNoResult: 'Для этого вызова нет записанного вывода — можно редактировать только имя и аргументы.',
         view: 'Версии',
         edit: 'Редактировать сообщение',
         editAssistant: 'Редактировать ответ и размышления',
@@ -2264,6 +2675,11 @@ return {
         if (n.deleted) return t('deletedVersion');
         if (n.isRoot) return t('original');
         if (n.operation === 'edit-compaction') return t('editedCompaction');
+        if (n.operation === 'edit-tool') {
+          return n.toolName
+            ? t('editedToolNamed', { turn: n.turn, tool: n.toolName })
+            : t('editedTool', { turn: n.turn });
+        }
         if (n.operation === 'edit-assistant') return t('editedAssistant', { turn: n.turn });
         if (n.operation === 'edit') return t('edited', { turn: n.turn });
         if (n.operation === 'retry') return t('retried', { turn: n.turn });
@@ -2312,7 +2728,7 @@ return {
               ref: function (el) { if (el) cardEls.current.set(n.id, el); else cardEls.current.delete(n.id); },
             },
               React.createElement('span', { className: 'mtx-card-icon' },
-                n.deleted ? '∅' : n.isRoot ? '●' : (n.operation === 'retry' ? '↻' : (n.operation === 'edit' || n.operation === 'edit-assistant' || n.operation === 'edit-compaction' ? '✎' : '💬'))),
+                n.deleted ? '∅' : n.isRoot ? '●' : (n.operation === 'retry' ? '↻' : (n.operation === 'edit' || n.operation === 'edit-assistant' || n.operation === 'edit-tool' || n.operation === 'edit-compaction' ? '✎' : '💬'))),
               React.createElement('span', { className: 'mtx-card-main' },
                 React.createElement('span', { className: 'mtx-card-title' }, cardTitle(n)),
                 React.createElement('span', { className: 'mtx-card-sub' }, sub)
@@ -2465,20 +2881,12 @@ return {
       }, PencilIcon());
     }
 
-    function AssistantTailEditor(props) {
-      const sessionId = props.sessionId;
-      const rawTurn = props.turn;
-      const turn = typeof rawTurn === 'number' ? rawTurn : (rawTurn && typeof rawTurn.turn === 'number' ? rawTurn.turn : undefined);
-      const prefs = usePrefs();
-      const editState = useAssistantEdit();
-      if (!editState || editState.sessionId !== sessionId || typeof editState.turn !== 'number' || editState.turn !== turn) {
-        return null;
-      }
-      const errText = editState.error === 'tool-calls-unsupported'
-        ? t('assistantToolCallsUnsupported')
-        : editState.error;
-      const canSave = !editState.loading && !editState.busy && editState.error !== 'tool-calls-unsupported'
-        && Array.isArray(editState.blocks) && editState.blocks.some(function (b) { return String(b.draft || '').trim() !== ''; });
+    function AssistantBlocksEditor(props) {
+      const editState = props.editState;
+      const prefs = props.prefs;
+      const canSave = !editState.loading && !editState.busy
+        && Array.isArray(editState.blocks) && editState.blocks.length > 0
+        && (editState.hasToolCalls || editState.blocks.some(function (b) { return String(b.draft || '').trim() !== ''; }));
       const handleSubmit = function () {
         if (canSave) assistantEditStore.submit(navigation, prefs, operationError);
       };
@@ -2500,7 +2908,7 @@ return {
             })
           );
         }) : null,
-        errText ? React.createElement('div', { className: 'mtx-error' }, errText) : null,
+        editState.error ? React.createElement('div', { className: 'mtx-error' }, editState.error) : null,
         React.createElement('div', { className: 'mtx-asst-footer' },
           React.createElement('span', { className: 'mtx-asst-note' },
             editState.shadowedByCompaction
@@ -2518,6 +2926,295 @@ return {
           )
         )
       );
+    }
+
+    function AssistantTailEditor(props) {
+      const sessionId = props.sessionId;
+      const rawTurn = props.turn;
+      const turn = typeof rawTurn === 'number' ? rawTurn : (rawTurn && typeof rawTurn.turn === 'number' ? rawTurn.turn : undefined);
+      const prefs = usePrefs();
+      const editState = useAssistantEdit();
+      if (!editState || editState.inlineStep || editState.sessionId !== sessionId
+        || typeof editState.turn !== 'number' || editState.turn !== turn) {
+        return null;
+      }
+      return React.createElement(AssistantBlocksEditor, { editState: editState, prefs: prefs });
+    }
+
+    function ToolCallEditor(props) {
+      const editState = props.editState;
+      const prefs = props.prefs;
+      const evalState = evaluateToolEditState(editState);
+      const canSave = !editState.loading && !editState.busy
+        && evalState.nameValid && evalState.argsValid && evalState.hasChanges;
+      const handleSubmit = function () {
+        if (canSave) toolEditStore.submit(navigation, prefs, operationError);
+      };
+      const nonImageNonText = Math.max(0, (editState.nonTextBlockCount || 0) - (editState.imageBlockCount || 0));
+      const footerHint = editState.shadowedByCompaction
+        ? t('shadowedEditHint')
+        : editState.prunedByResultPruner
+          ? t('toolPrunedHint')
+          : t((prefs.retireMode || 'purge') === 'purge' ? 'toolNotePurge' : 'toolNoteBranch');
+      return React.createElement('div', {
+        className: 'mtx-tool-editor',
+        'data-tool-editor': editState.callId,
+        onClick: function (e) { e.stopPropagation(); },
+      },
+        editState.loading
+          ? React.createElement('div', { className: 'mtx-asst-note' }, t('loadingTool'))
+          : React.createElement(React.Fragment, null,
+            React.createElement('div', { className: 'mtx-tool-head' },
+              React.createElement('span', { className: 'mtx-asst-label' }, t('toolNameLabel')),
+              React.createElement('input', {
+                type: 'text',
+                className: 'mtx-tool-name',
+                'aria-label': t('toolNameLabel'),
+                value: editState.nameDraft,
+                disabled: editState.busy,
+                onChange: function (e) { toolEditStore.updateName(e.target.value); },
+                onKeyDown: function (e) {
+                  if (e.key === 'Escape') toolEditStore.close();
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleSubmit();
+                },
+              }),
+              editState.shadowedByCompaction
+                ? React.createElement('span', { className: 'mtx-comp-badge', 'data-shadowed': '' }, t('compactionShadowedBadge'))
+                : null,
+              !editState.shadowedByCompaction && editState.prunedByResultPruner
+                ? React.createElement('span', { className: 'mtx-tool-badge-warn' }, t('toolPrunedBadge'))
+                : null,
+              React.createElement('span', { className: 'mtx-comp-spacer' }),
+              React.createElement('span', { className: 'mtx-comp-meta' },
+                t('compactionTokensDiff', { before: editState.estimatedBeforeTokens, after: evalState.draftTokens }))
+            ),
+            React.createElement('div', { className: 'mtx-asst-block' },
+              React.createElement('div', { className: 'mtx-tool-sec-bar' },
+                React.createElement('span', { className: 'mtx-asst-label' }, t('toolArgsLabel')),
+                React.createElement('div', { className: 'mtx-tool-sec-tools' },
+                  React.createElement('button', {
+                    type: 'button',
+                    className: 'mtx-tool-mini-btn',
+                    'data-tool-act': 'format-json',
+                    disabled: editState.busy,
+                    onClick: function () { toolEditStore.formatArguments(t('toolInvalidJson')); },
+                  }, t('toolFormatJson'))
+                )
+              ),
+              React.createElement('textarea', {
+                className: 'mtx-tool-textarea',
+                'data-tool-field': 'arguments',
+                'data-invalid': !evalState.argsValid || undefined,
+                value: editState.argumentsDraft,
+                disabled: editState.busy,
+                onChange: function (e) { toolEditStore.updateArguments(e.target.value); },
+                onKeyDown: function (e) {
+                  if (e.key === 'Escape') toolEditStore.close();
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleSubmit();
+                },
+              }),
+              !evalState.argsValid
+                ? React.createElement('div', { className: 'mtx-error' }, t('toolInvalidJson'))
+                : null
+            ),
+            editState.hasResult
+              ? React.createElement('div', { className: 'mtx-asst-block' },
+                React.createElement('div', { className: 'mtx-tool-sec-bar' },
+                  React.createElement('span', { className: 'mtx-asst-label' }, t('toolResultLabel')),
+                  React.createElement('div', { className: 'mtx-tool-sec-tools' },
+                    React.createElement('label', {
+                      className: 'mtx-tool-check',
+                      'data-error': editState.isErrorDraft || undefined,
+                    },
+                      React.createElement('input', {
+                        type: 'checkbox',
+                        'data-tool-field': 'is-error',
+                        checked: !!editState.isErrorDraft,
+                        disabled: editState.busy,
+                        onChange: function (e) { toolEditStore.toggleIsError(e.target.checked); },
+                      }),
+                      React.createElement('span', null, t('toolMarkError'))
+                    ),
+                    React.createElement('button', {
+                      type: 'button',
+                      className: 'mtx-tool-mini-btn',
+                      'data-tool-act': 'omit-output',
+                      disabled: editState.busy,
+                      onClick: function () { toolEditStore.omitOutput(); },
+                    }, t('toolOmitOutput'))
+                  )
+                ),
+                Array.isArray(editState.resultBlocks) && editState.resultBlocks.length > 0
+                  ? editState.resultBlocks.map(function (b, idx) {
+                    return React.createElement('div', { key: b.blockIndex, className: 'mtx-asst-block' },
+                      editState.resultBlocks.length > 1
+                        ? React.createElement('span', { className: 'mtx-asst-note' }, t('toolResultPartLabel', { index: idx + 1 }))
+                        : null,
+                      React.createElement('textarea', {
+                        className: 'mtx-tool-textarea',
+                        'data-tool-field': 'result',
+                        'data-block-index': b.blockIndex,
+                        value: b.draft,
+                        disabled: editState.busy,
+                        onChange: function (e) { toolEditStore.updateResultBlock(b.blockIndex, e.target.value); },
+                        onKeyDown: function (e) {
+                          if (e.key === 'Escape') toolEditStore.close();
+                          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleSubmit();
+                        },
+                      })
+                    );
+                  })
+                  : React.createElement('textarea', {
+                    className: 'mtx-tool-textarea',
+                    'data-tool-field': 'result-single',
+                    value: editState.singleResultDraft,
+                    disabled: editState.busy,
+                    onChange: function (e) { toolEditStore.updateSingleResult(e.target.value); },
+                    onKeyDown: function (e) {
+                      if (e.key === 'Escape') toolEditStore.close();
+                      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleSubmit();
+                    },
+                  }),
+                editState.imageBlockCount > 0
+                  ? React.createElement('div', { className: 'mtx-img' }, t('images', { count: editState.imageBlockCount }))
+                  : null,
+                nonImageNonText > 0
+                  ? React.createElement('div', { className: 'mtx-img' }, t('toolNonTextKept', { count: nonImageNonText }))
+                  : null
+              )
+              : React.createElement('div', { className: 'mtx-asst-note' }, t('toolNoResult'))
+          ),
+        editState.error ? React.createElement('div', { className: 'mtx-error' }, editState.error) : null,
+        React.createElement('div', { className: 'mtx-asst-footer' },
+          React.createElement('span', { className: 'mtx-asst-note' }, footerHint),
+          React.createElement('div', { className: 'mtx-asst-actions' },
+            React.createElement('button', {
+              type: 'button', className: 'mtx-btn', disabled: editState.busy,
+              onClick: function () { toolEditStore.close(); },
+            }, t('cancel')),
+            React.createElement('button', {
+              type: 'button', className: 'mtx-btn', 'data-primary': '', disabled: !canSave,
+              onClick: handleSubmit,
+            }, t('save'))
+          )
+        )
+      );
+    }
+
+    function installToolCallEditing() {
+      if (typeof slots.entriesOfSlot !== 'function') return;
+      return slots.inject('tool.call.toolview', function () {
+        const entry = slots.entriesOfSlot('conversation.chat.node')
+          .find(function (row) { return row && row.component && row.options && row.options.key === 'tool-call'; });
+        if (!entry) return;
+        const Original = entry.component;
+        function EditableToolCallTree(props) {
+          const prefs = usePrefs();
+          const editState = useToolEdit();
+          const list = useSessionList();
+          const sessionId = props.sessionId;
+          const node = props.node;
+          const root = node && node.data ? node.data.root : null;
+          const loc = node ? node.location : null;
+          const turnLoc = loc && (loc.kind === 'step' || loc.kind === 'turn') ? loc.turn : null;
+          const turnClosed = !!(turnLoc && turnLoc.status === 'closed');
+          const isSettled = !!(root && root.kind === 'tool-result');
+          const callId = root && typeof root.callId === 'string' ? root.callId : '';
+          const canShow = sessionId !== undefined && turnClosed && isSettled && callId !== '' && root.parentCallId === undefined;
+          if (!canShow) return React.createElement(Original, props);
+          const summary = list.byId[sessionId];
+          const running = !!(summary && summary.running);
+          const active = !!(editState && editState.sessionId === sessionId && editState.callId === callId);
+          const disabled = (running && !prefs.stopOnEdit) || !!(editState && editState.busy);
+          return React.createElement('div', {
+            className: 'mtx-tool-wrap',
+            'data-mtx-tool-call': callId,
+            'data-editing': active || undefined,
+          },
+            React.createElement(Original, props),
+            React.createElement('button', {
+              type: 'button',
+              className: 'mtx-tool-edit-btn',
+              title: t('editTool'),
+              'aria-label': t('editTool'),
+              'data-active': active || undefined,
+              disabled: disabled,
+              onClick: function (e) {
+                e.stopPropagation();
+                e.preventDefault();
+                toolEditStore.open(sessionId, callId);
+              },
+            }, PencilIcon()),
+            active ? React.createElement(ToolCallEditor, { editState: editState, prefs: prefs }) : null
+          );
+        }
+        entry.component = EditableToolCallTree;
+        return function () { if (entry.component === EditableToolCallTree) entry.component = Original; };
+      });
+    }
+
+    function installIntermediateAssistantEditing() {
+      if (typeof slots.entriesOfSlot !== 'function') return;
+      return slots.inject('conversation.chat.reasoning.body', function () {
+        const entry = slots.entriesOfSlot('conversation.chat.node')
+          .find(function (row) { return row && row.component && row.options && row.options.key === 'assistant-step'; });
+        if (!entry) return;
+        const Original = entry.component;
+        function EditableAssistantStep(props) {
+          const prefs = usePrefs();
+          const editState = useAssistantEdit();
+          const list = useSessionList();
+          const tail = typeof props.useTurnData === 'function' ? props.useTurnData('turn-tail') : undefined;
+          const sessionId = props.sessionId;
+          const node = props.node;
+          const data = node && node.data ? node.data : null;
+          const loc = node ? node.location : null;
+          const turnLoc = loc && (loc.kind === 'step' || loc.kind === 'turn') ? loc.turn : null;
+          const finalNode = data ? data.finalNode : undefined;
+          const isClosing = !!(tail && tail.closing && tail.closing.finalNode && finalNode && tail.closing.finalNode.seq === finalNode.seq);
+          const blocks = Array.isArray(data && data.blocks) ? data.blocks : [];
+          const hasText = blocks.some(function (b) { return b && b.kind === 'text' && typeof b.text === 'string' && b.text.trim() !== ''; });
+          const hasReasoning = blocks.some(function (b) { return b && b.kind === 'reasoning' && typeof b.text === 'string' && b.text.trim() !== ''; });
+          const groupPart = props.groupPart;
+          const ownsPart = groupPart === 'reasoning' ? !hasText : (hasText || hasReasoning);
+          const messageId = finalNode && typeof finalNode.messageId === 'string' ? finalNode.messageId : '';
+          const canShow = sessionId !== undefined
+            && data && data.status === 'settled'
+            && turnLoc && turnLoc.status === 'closed'
+            && messageId !== ''
+            && !isClosing
+            && (hasText || hasReasoning)
+            && ownsPart;
+          if (!canShow) return React.createElement(Original, props);
+          const summary = list.byId[sessionId];
+          const running = !!(summary && summary.running);
+          const active = !!(editState && editState.inlineStep && editState.sessionId === sessionId && editState.messageId === messageId);
+          const disabled = (running && !prefs.stopOnEdit) || !!(editState && editState.busy);
+          return React.createElement('div', {
+            className: 'mtx-step-wrap',
+            'data-mtx-assistant-step': messageId,
+            'data-editing': active || undefined,
+          },
+            React.createElement(Original, props),
+            React.createElement('button', {
+              type: 'button',
+              className: 'mtx-step-edit-btn',
+              title: t('editStep'),
+              'aria-label': t('editStep'),
+              'data-active': active || undefined,
+              disabled: disabled,
+              onClick: function (e) {
+                e.stopPropagation();
+                e.preventDefault();
+                assistantEditStore.open(sessionId, messageId, { inlineStep: true, eventSeq: finalNode.seq });
+              },
+            }, PencilIcon()),
+            active ? React.createElement(AssistantBlocksEditor, { editState: editState, prefs: prefs }) : null
+          );
+        }
+        entry.component = EditableAssistantStep;
+        return function () { if (entry.component === EditableAssistantStep) entry.component = Original; };
+      });
     }
 
     slots.inject('settings.section', function () {
@@ -2568,15 +3265,6 @@ return {
         return function () {};
       }
     });
-
-    function estimateClientTokens(text) {
-      if (typeof text !== 'string' || text.length === 0) return 0;
-      let units = 0;
-      for (let i = 0; i < text.length; i += 1) {
-        units += text.charCodeAt(i) > 0x2e7f ? 0.67 : 0.25;
-      }
-      return Math.max(1, Math.ceil(units));
-    }
 
     function CompactionSummaryEditor(props) {
       const sessionId = props.sessionId;
@@ -2744,5 +3432,8 @@ return {
         return function () {};
       }
     });
+
+    installToolCallEditing();
+    installIntermediateAssistantEditing();
   }
 };
