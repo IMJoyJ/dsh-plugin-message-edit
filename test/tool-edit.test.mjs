@@ -395,10 +395,11 @@ test('edit-tool allows editing result on malformed-args call, supports empty res
   assert.equal(noResArgsOk.status, 200, JSON.stringify(noResArgsOk.json));
 });
 
-test('real DSH 0.2.3-alpha.3 JSONL & SQLite: edit tool call/result, pruner replacement chain, image/offload projection, compaction shadow, LLM serialization & cold restore', async (t) => {
-  assert.ok(existsSync(`${DSH_ROOT}/packages/core/session/lib/index.js`), 'Expected built DSH 0.2.3-alpha.3 packages');
+test('real DSH 0.4.0-alpha.1 JSONL & SQLite: edit tool call/result, pruner replacement chain, image/offload projection, compaction shadow, LLM serialization & cold restore', async (t) => {
+  assert.ok(existsSync(`${DSH_ROOT}/packages/core/session-store/lib/index.js`), 'Expected built DSH 0.4.0-alpha.1 packages');
   const { Context } = await import(pathToFileURL(`${DSH_ROOT}/packages/core/session/node_modules/@deepseek-ai/cordis/lib/index.js`).href);
-  const sessionMod = await import(pathToFileURL(`${DSH_ROOT}/packages/core/session/lib/index.js`).href);
+  const sessionStoreMod = await import(pathToFileURL(`${DSH_ROOT}/packages/core/session-store/lib/index.js`).href);
+  const sessionDataMod = await import(pathToFileURL(`${DSH_ROOT}/packages/session/session-data-persisted/lib/index.js`).href);
   const jsonlMod = await import(pathToFileURL(`${DSH_ROOT}/packages/session/session-persistence-jsonl/lib/index.js`).href);
   const sqliteMod = await import(pathToFileURL(`${DSH_ROOT}/packages/session/session-persistence-sqlite/lib/index.js`).href);
   const deepseekSerializeMod = await import(pathToFileURL(`${DSH_ROOT}/packages/llm/llm-deepseek/lib/types/serialize.js`).href);
@@ -410,72 +411,54 @@ test('real DSH 0.2.3-alpha.3 JSONL & SQLite: edit tool call/result, pruner repla
     const ctx = new Context();
     let route;
     const liveAgents = new Map();
-    const writers = new Map();
+    const dataHandles = new Map();
     const detachers = new Map();
+    const archivedSessions = [];
 
     t.after(async () => {
       for (const detach of detachers.values()) { try { detach(); } catch {} }
-      for (const w of writers.values()) { try { await w.close(); } catch {} }
+      for (const d of dataHandles.values()) { try { await d.close(); } catch {} }
       await ctx.fiber.dispose();
       rmSync(dir, { recursive: true, force: true });
     });
 
-    await ctx.plugin(sessionMod.default);
+    await ctx.plugin(sessionStoreMod.default);
+    await ctx.plugin(sessionDataMod.default);
     ctx.sessions.registerMessageProjection(imageOffloadMod.imageOffloadProjection);
     await ctx.plugin(mode === 'jsonl' ? jsonlMod : sqliteMod, { root: dir, compression: 'none' });
     ctx.provide('sessionQuery', {
       async listSessions() { return ctx.sessionPersistence.list(); },
       async readSession(id) {
-        const reader = await ctx.sessionPersistence.open(id, 'read');
-        try {
-          const read = await reader.read();
-          return { session: reader.header, events: read.events, inheritedEventCount: reader.inheritedEventCount };
-        } finally {
-          await reader.close();
-        }
+        const data = await ctx.sessionData.open(id, { mode: 'read' });
+        return {
+          session: data.header,
+          events: await data.readEvents(),
+          inheritedEventCount: data.inheritedEventCount,
+          persistedEventCount: data.persistedEventCount,
+        };
       },
     });
     ctx.provide('webServer', { register(spec) { route = spec.handler; return () => {}; } });
-    ctx.provide('workspaceRegistry', { archivedSessionIds: [], list: () => [] });
+    ctx.provide('workspaceRegistry', {
+      archivedSessionIds: archivedSessions,
+      list: () => [],
+      async archiveSession(id) {
+        if (!archivedSessions.includes(id)) archivedSessions.push(id);
+      },
+    });
 
-    async function enterDurable(sessionId, opts = {}) {
-      const persistence = ctx.get('sessionPersistence');
-      const header = {
-        version: sessionMod.SESSION_FORMAT_VERSION,
-        id: sessionId,
-        createdAt: Date.now(),
-        cwd: dir,
-        isSeeded: Array.isArray(opts.seed),
-        ...opts.meta,
-      };
-      const session = sessionMod.Session.create(
-        sessionId,
-        opts.seed,
-        header,
-        opts.inheritedEventCount ?? 0,
-        ctx.sessions.messageProjections,
-      );
-      const writer = await persistence.create(session.header, {
-        ...opts.inheritedEventCount === undefined ? {} : { inheritedEventCount: opts.inheritedEventCount },
-        ...opts.parentSource === undefined ? {} : { parentSource: opts.parentSource },
-      });
-      if (!opts.parentSource) {
-        const initEvents = session.snapshotEvents();
-        if (initEvents.length > 0) {
-          await writer.append(initEvents);
-          await writer.flush();
-        }
-      } else {
-        await writer.flush();
-      }
-      writers.set(sessionId, writer);
+    async function mountSessionData(data, agentOptions = { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' }) {
+      const sessionId = data.header.id;
+      const session = ctx.sessions.prepare(data, { mode: 'create' });
+      await data.flush();
+      dataHandles.set(sessionId, data);
       const detach = ctx.sessions.enter(session);
       detachers.set(sessionId, detach);
       ctx.sessions.announce(session);
 
       const agent = {
         session,
-        options: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' },
+        options: agentOptions,
         inbox: { clear() {} },
         runMaintenance: (fn) => fn(),
         cancel() {},
@@ -486,30 +469,31 @@ test('real DSH 0.2.3-alpha.3 JSONL & SQLite: edit tool call/result, pruner repla
       return agent;
     }
 
+    async function enterDurable(sessionId, opts = {}) {
+      const data = await ctx.sessionData.create(sessionId, { cwd: dir, ...opts.meta });
+      return mountSessionData(data, opts.agentOptions);
+    }
+
     async function disposeDurable(sessionId) {
       liveAgents.delete(sessionId);
       const s = ctx.sessions.get(sessionId);
       if (s) await ctx.sessions.flush(s);
       const d = detachers.get(sessionId);
       if (d) { detachers.delete(sessionId); d(); }
-      const w = writers.get(sessionId);
-      if (w) { writers.delete(sessionId); await w.close(); }
+      const h = dataHandles.get(sessionId);
+      if (h) { dataHandles.delete(sessionId); await h.close(); }
       return true;
     }
 
     ctx.provide('agents', {
       get: (id) => liveAgents.get(id),
-      async create(opts) {
-        const agent = await enterDurable(opts.sessionId, {
-          ...opts,
-          parentSource: opts.parentSource ? {
-            sessionId: opts.parentSource.sessionId,
-            endSeq: opts.parentSource.endSeq,
-            events: opts.seed,
-          } : undefined,
-        });
-        await opts.setup({}, agent);
-        return { agent, async dispose() { await disposeDurable(opts.sessionId); } };
+      async create() {
+        throw new Error('AGENT_INVALID_OPTIONS: 0.4.0-alpha.1 must use sessionData.create + agents.createFromData');
+      },
+      async createFromData(data, opts = {}) {
+        const agent = await mountSessionData(data, opts.agentOptions);
+        await opts.setup?.({}, agent);
+        return { agent, async dispose() { await disposeDurable(data.header.id); } };
       },
       async dispose(id) { return disposeDurable(id); },
     });
@@ -517,6 +501,7 @@ test('real DSH 0.2.3-alpha.3 JSONL & SQLite: edit tool call/result, pruner repla
     apply({
       logger: console,
       get: (name) => ctx.get(name),
+      on: (event, listener) => ctx.on(event, listener),
       effect: (fn) => fn(),
       webServer: ctx.get('webServer'),
       sessions: ctx.get('sessions'),
@@ -767,16 +752,16 @@ test('real DSH 0.2.3-alpha.3 JSONL & SQLite: edit tool call/result, pruner repla
 
     // 6) Cold restore from persistence (JSONL & SQLite) with imageOffloadProjection reproduces identical active history
     await disposeDurable(s4.id);
-    const cold = await ctx.sessionQuery.readSession(s4.id);
-    const restored = sessionMod.Session.fromRestore(
-      s4.id,
-      cold.events,
-      cold.session,
-      cold.inheritedEventCount,
-      'detached',
-      ctx.sessions.messageProjections,
-    );
-    assert.deepEqual(restored.deriveMessages(), finalMessages, `Cold restore (${mode}) must match live derived messages`);
+    const restoreData = await ctx.sessionData.open(s4.id, { mode: 'write' });
+    try {
+      const restored = sessionStoreMod.Session.fromData(restoreData, {
+        mode: 'restore',
+        projections: ctx.sessions.messageProjections,
+      });
+      assert.deepEqual(restored.deriveMessages(), finalMessages, `Cold restore (${mode}) must match live derived messages`);
+    } finally {
+      await restoreData.close();
+    }
   }
 });
 
